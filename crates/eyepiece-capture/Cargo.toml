@@ -11,6 +11,11 @@ default = ["x11"]
 x11 = ["dep:x11rb"]
 pipewire = ["dep:pipewire", "dep:ashpd", "dep:pollster"]
 
+[[example]]
+name = "x11-viewport"
+required-features = ["x11"]
+test = true
+
 [dependencies]
 eyepiece-link = { path = "../eyepiece-link" }
 

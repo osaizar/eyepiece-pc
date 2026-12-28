@@ -148,7 +148,8 @@ export const eyepiece = $root.eyepiece = (() => {
                  * @property {eyepiece.rpc.v1.IStart|null} [start] Envelope start
                  * @property {eyepiece.rpc.v1.IStop|null} [stop] Envelope stop
                  * @property {eyepiece.rpc.v1.IRestart|null} [restart] Envelope restart
-                 * @property {eyepiece.rpc.v1.IRecenter|null} [recenter] Envelope recenter
+                  * @property {eyepiece.rpc.v1.IRecenter|null} [recenter] Envelope recenter
+                  * @property {eyepiece.rpc.v1.IRecenter|null} [recenterViewport] Envelope local viewport recenter
                  * @property {eyepiece.rpc.v1.IForceIdr|null} [forceIdr] Envelope forceIdr
                  * @property {eyepiece.rpc.v1.ISetPreview|null} [setPreview] Envelope setPreview
                  * @property {eyepiece.rpc.v1.ISetCommandLine|null} [setCommandLine] Envelope setCommandLine
@@ -264,6 +265,14 @@ export const eyepiece = $root.eyepiece = (() => {
                  * @instance
                  */
                 Envelope.prototype.recenter = null;
+
+                /**
+                 * Envelope local viewport recenter.
+                 * @member {eyepiece.rpc.v1.IRecenter|null|undefined} recenterViewport
+                 * @memberof eyepiece.rpc.v1.Envelope
+                 * @instance
+                 */
+                Envelope.prototype.recenterViewport = null;
 
                 /**
                  * Envelope forceIdr.
@@ -504,12 +513,12 @@ export const eyepiece = $root.eyepiece = (() => {
 
                 /**
                  * Envelope message.
-                 * @member {"getState"|"setProperties"|"start"|"stop"|"restart"|"recenter"|"forceIdr"|"setPreview"|"setCommandLine"|"listKmsOutputs"|"setGogglesSetting"|"state"|"error"|"log"|"pose"|"metrics"|"preview"|"acknowledged"|"kmsOutputs"|"goggles"|"video"|"ping"|"control"|"guiAlpha"|"pong"|"frame"|"info"|"keyRequest"|"guiAlphaAck"|"paneAlpha"|"paneAlphaAck"|"configure"|"configureAck"|undefined} message
+                  * @member {"getState"|"setProperties"|"start"|"stop"|"restart"|"recenter"|"forceIdr"|"setPreview"|"setCommandLine"|"listKmsOutputs"|"setGogglesSetting"|"recenterViewport"|"state"|"error"|"log"|"pose"|"metrics"|"preview"|"acknowledged"|"kmsOutputs"|"goggles"|"video"|"ping"|"control"|"guiAlpha"|"pong"|"frame"|"info"|"keyRequest"|"guiAlphaAck"|"paneAlpha"|"paneAlphaAck"|"configure"|"configureAck"|undefined} message
                  * @memberof eyepiece.rpc.v1.Envelope
                  * @instance
                  */
                 Object.defineProperty(Envelope.prototype, "message", {
-                    get: $util.oneOfGetter($oneOfFields = ["getState", "setProperties", "start", "stop", "restart", "recenter", "forceIdr", "setPreview", "setCommandLine", "listKmsOutputs", "setGogglesSetting", "state", "error", "log", "pose", "metrics", "preview", "acknowledged", "kmsOutputs", "goggles", "video", "ping", "control", "guiAlpha", "pong", "frame", "info", "keyRequest", "guiAlphaAck", "paneAlpha", "paneAlphaAck", "configure", "configureAck"]),
+                    get: $util.oneOfGetter($oneOfFields = ["getState", "setProperties", "start", "stop", "restart", "recenter", "forceIdr", "setPreview", "setCommandLine", "listKmsOutputs", "setGogglesSetting", "recenterViewport", "state", "error", "log", "pose", "metrics", "preview", "acknowledged", "kmsOutputs", "goggles", "video", "ping", "control", "guiAlpha", "pong", "frame", "info", "keyRequest", "guiAlphaAck", "paneAlpha", "paneAlphaAck", "configure", "configureAck"]),
                     set: $util.oneOfSetter($oneOfFields)
                 });
 
@@ -559,6 +568,8 @@ export const eyepiece = $root.eyepiece = (() => {
                         $root.eyepiece.rpc.v1.Restart.encode(message.restart, writer.uint32(/* id 14, wireType 2 =*/114).fork(), q + 1).ldelim();
                     if (message.recenter != null && Object.hasOwnProperty.call(message, "recenter"))
                         $root.eyepiece.rpc.v1.Recenter.encode(message.recenter, writer.uint32(/* id 15, wireType 2 =*/122).fork(), q + 1).ldelim();
+                    if (message.recenterViewport != null && Object.hasOwnProperty.call(message, "recenterViewport"))
+                        $root.eyepiece.rpc.v1.Recenter.encode(message.recenterViewport, writer.uint32(/* id 21, wireType 2 =*/170).fork(), q + 1).ldelim();
                     if (message.forceIdr != null && Object.hasOwnProperty.call(message, "forceIdr"))
                         $root.eyepiece.rpc.v1.ForceIdr.encode(message.forceIdr, writer.uint32(/* id 16, wireType 2 =*/130).fork(), q + 1).ldelim();
                     if (message.setPreview != null && Object.hasOwnProperty.call(message, "setPreview"))
@@ -717,6 +728,10 @@ export const eyepiece = $root.eyepiece = (() => {
                             }
                         case 20: {
                                 message.setGogglesSetting = $root.eyepiece.rpc.v1.SetGogglesSetting.decode(reader, reader.uint32(), undefined, long + 1);
+                                break;
+                            }
+                        case 21: {
+                                message.recenterViewport = $root.eyepiece.rpc.v1.Recenter.decode(reader, reader.uint32(), undefined, long + 1);
                                 break;
                             }
                         case 30: {
@@ -923,6 +938,16 @@ export const eyepiece = $root.eyepiece = (() => {
                             let error = $root.eyepiece.rpc.v1.Recenter.verify(message.recenter, long + 1);
                             if (error)
                                 return "recenter." + error;
+                        }
+                    }
+                    if (message.recenterViewport != null && Object.hasOwnProperty.call(message, "recenterViewport")) {
+                        if (properties.message === 1)
+                            return "message: multiple values";
+                        properties.message = 1;
+                        {
+                            let error = $root.eyepiece.rpc.v1.Recenter.verify(message.recenterViewport, long + 1);
+                            if (error)
+                                return "recenterViewport." + error;
                         }
                     }
                     if (message.forceIdr != null && Object.hasOwnProperty.call(message, "forceIdr")) {
@@ -1249,6 +1274,11 @@ export const eyepiece = $root.eyepiece = (() => {
                             throw TypeError(".eyepiece.rpc.v1.Envelope.recenter: object expected");
                         message.recenter = $root.eyepiece.rpc.v1.Recenter.fromObject(object.recenter, long + 1);
                     }
+                    if (object.recenterViewport != null) {
+                        if (!$util.isObject(object.recenterViewport))
+                            throw TypeError(".eyepiece.rpc.v1.Envelope.recenterViewport: object expected");
+                        message.recenterViewport = $root.eyepiece.rpc.v1.Recenter.fromObject(object.recenterViewport, long + 1);
+                    }
                     if (object.forceIdr != null) {
                         if (!$util.isObject(object.forceIdr))
                             throw TypeError(".eyepiece.rpc.v1.Envelope.forceIdr: object expected");
@@ -1445,6 +1475,11 @@ export const eyepiece = $root.eyepiece = (() => {
                         object.recenter = $root.eyepiece.rpc.v1.Recenter.toObject(message.recenter, options, q + 1);
                         if (options.oneofs)
                             object.message = "recenter";
+                    }
+                    if (message.recenterViewport != null && Object.hasOwnProperty.call(message, "recenterViewport")) {
+                        object.recenterViewport = $root.eyepiece.rpc.v1.Recenter.toObject(message.recenterViewport, options, q + 1);
+                        if (options.oneofs)
+                            object.message = "recenterViewport";
                     }
                     if (message.forceIdr != null && Object.hasOwnProperty.call(message, "forceIdr")) {
                         object.forceIdr = $root.eyepiece.rpc.v1.ForceIdr.toObject(message.forceIdr, options, q + 1);

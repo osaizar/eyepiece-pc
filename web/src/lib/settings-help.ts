@@ -50,6 +50,8 @@ export const settingsHelp: Record<string, string> = {
   vf: "Append FFmpeg video filters to the conversion chain.",
   no_video: "Run head tracking without a video stream.",
   head_tracking: "Send goggles pose data to opentrack; also enabled by head-tracking-only mode or pose printing.",
+  head_view:
+    "Pan a fixed-size X11 root-window viewport from fresh active goggles pose. Linux X11 only; select X11 first. This is independent of opentrack output and applies after restarting the stream.",
   opentrack: "UDP destination for opentrack; leave empty to disable pose output.",
   print_pose: "Print head-tracking pose data to the log.",
   preview: "Show an external ffplay preview at X,Y; leave empty to disable it.",

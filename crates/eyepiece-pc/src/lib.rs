@@ -11,8 +11,9 @@ pub mod rpc;
 pub mod session;
 #[cfg(feature = "tray")]
 mod tray;
+pub mod viewport;
 
-pub use session::{run, Config, Control, Events, SourceKind};
 pub use eyepiece_av as av;
 pub use eyepiece_capture as capture;
 pub use eyepiece_link as link;
+pub use session::{run, Config, Control, Events, SourceKind};

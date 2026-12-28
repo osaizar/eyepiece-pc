@@ -18,6 +18,33 @@ In opentrack: *Input* = "UDP over network", port 4242. Set a centre key in opent
   interface inside that prefix. Start opentrack before the game.
 - Native Linux games with opentrack/UDP support can read the UDP stream directly.
 
+## Head-directed X11 viewport
+
+On Linux with the X11 source available, `--head-view` opts into moving the captured viewport
+across the X11 root window. It is independent of `--head-tracking`: head view asks the bridge
+for pose telemetry but does not send pose to opentrack unless head tracking/opentrack output is
+also enabled. The setting is off by default; all other capture sources continue using their
+existing fixed behavior.
+
+```sh
+eyepiece-pc --source x11 --head-view
+```
+
+By default, head view captures a 1920×1080 viewport. `--region WxH+X+Y` sets its dimensions
+(the supplied X/Y are ignored in head-view mode); the viewport starts centered and is clamped
+to the reachable X11 root bounds. Without `--head-view`, the existing X11 region behavior is
+unchanged. A region larger than the X11 root is rejected.
+
+Head view follows only fresh, active pose samples using their PC-monotonic arrival time. The
+goggles' device timestamp is not compared with the PC clock. Missing/stale tracking holds the
+last view, and recovery re-anchors to avoid a jump. `v` on the interactive stdin (or the
+**Recenter Viewport** button in the UI) recenters this local view; `r` and **Recenter Head Pose**
+continue to issue the existing goggles/opentrack recenter command.
+
+The viewport control is testable without goggles through the deterministic controller unit
+tests. Live movement requires an X11 session and bridge pose telemetry. Cursor compositing and
+Wayland/PipeWire head view are not included.
+
 ## OpenXR through Monado (Linux, experimental)
 
 `eyepiece-xr` (`crates/eyepiece-xr`) forwards the pose that eyepiece-pc already sends to opentrack into Monado's

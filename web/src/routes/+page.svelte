@@ -14,6 +14,7 @@
   import {
     coerceSettingValue,
     findSetting,
+    poseTelemetryEnabled,
     trackingEnabled,
     type Metrics,
     type Pin,
@@ -123,12 +124,12 @@
       if (nextCommand !== commandLine) commandEdit = nextCommand;
       commandLine = nextCommand;
       runningCommandLine = response.state.runningCommandLine ?? "";
-      if (!connected || !trackingEnabled(values)) pose = null;
+      if (!connected || !poseTelemetryEnabled(values)) pose = null;
     } else if (response.metrics) {
       latest = metricValues(response.metrics);
       samples = appendSample(samples, latest);
     } else if (response.pose) {
-      if (trackingEnabled(values)) {
+      if (poseTelemetryEnabled(values)) {
         pose = { yaw: response.pose.yaw ?? 0, pitch: response.pose.pitch ?? 0, roll: response.pose.roll ?? 0 };
       }
     } else if (response.log) {
@@ -241,7 +242,7 @@
   async function submitSettings(next: Record<string, unknown>): Promise<boolean> {
     const edits = settingEdits.begin(next);
     values = settingEdits.snapshot();
-    if (!trackingEnabled(values)) pose = null;
+    if (!poseTelemetryEnabled(values)) pose = null;
     const accepted = await send({
       setProperties: {
         properties: Object.entries(next).map(([name, value]) => ({ name, value: wireValue(value) })),
@@ -342,6 +343,7 @@
   const workerConnected = $derived(workerStatus === "connected");
   const trackingImplied = $derived(Boolean(values.no_video || values.print_pose));
   const trackingOn = $derived(trackingEnabled(values));
+  const poseTelemetryOn = $derived(poseTelemetryEnabled(runningValues));
   const previewHasAlpha = $derived(
     previewSample?.packedAlpha === true || runningValues.alpha === "source" || Boolean(runningValues.color_key),
   );
@@ -452,8 +454,10 @@
       {latest}
       {schema}
       {values}
+      {runningValues}
       {trackingImplied}
       {trackingOn}
+      {poseTelemetryOn}
       {running}
       {changeSetting}
       {changeAlphaSettings}

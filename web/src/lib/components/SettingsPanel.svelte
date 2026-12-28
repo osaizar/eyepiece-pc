@@ -73,6 +73,17 @@
           <div class="settings-grid">
             {#each group.settings as setting (setting.name)}
               {@const sliderStep = settingSliderStep(setting)}
+              {@const headViewUnavailable =
+                setting.name === "head_view" &&
+                (values.source !== "x11" || Boolean(values.no_video) || Boolean(values.no_connect))}
+              {@const settingHelp =
+                setting.name === "head_view" && headViewUnavailable
+                  ? Boolean(values.no_connect)
+                    ? "Head view requires a bridge connection; turn off No Connect."
+                    : values.source !== "x11"
+                    ? "Available on Linux with the X11 source. Select X11 to enable this option."
+                    : "Head view requires video capture; turn off Head Tracking Only."
+                  : settingsHelp[setting.name] ?? setting.description}
               {#if setting.name === "pane"}
                 <div class="pane-setting">
                   <PaneEditor
@@ -96,7 +107,7 @@
               {:else if setting.name === "encoder"}
                 <div class="setting-row">
                   <span class="setting-label"
-                    >{titleCase(setting.description)}<span class="setting-help"
+                      >{titleCase(setting.description)}<span class="setting-help"
                       >{settingsHelp[setting.name] ?? setting.description}</span
                     ></span
                   >
@@ -136,13 +147,15 @@
                 <label class="setting-row"
                   ><span class="setting-label"
                     >{titleCase(setting.description)}<span class="setting-help"
-                      >{settingsHelp[setting.name] ?? setting.description}</span
+                      >{settingHelp}</span
                     ></span
                   >
                   {#if setting.type === "boolean"}
                     <input
                       type="checkbox"
                       checked={Boolean(values[setting.name])}
+                      disabled={headViewUnavailable}
+                      title={headViewUnavailable ? settingHelp : undefined}
                       onchange={(event) => changeSetting(setting, event.currentTarget.checked)}
                     />
                   {:else if setting.type === "choice"}

@@ -5,20 +5,22 @@
 //! If anything is slow, the next refresh is simply missed (drop, never queue).
 
 use crate::preview::Preview;
-use std::collections::VecDeque;
-use std::fs::File;
-use std::io::Write;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+#[cfg(all(target_os = "linux", feature = "x11"))]
+use crate::viewport;
 use eyepiece_av::encoder;
-use eyepiece_av::{ConvertConfig, Converter, Encoder, EncoderConfig, Packet, PackedAlpha, Source};
+use eyepiece_av::{ConvertConfig, Converter, Encoder, EncoderConfig, PackedAlpha, Packet, Source};
 use eyepiece_capture::SyncMode;
 use eyepiece_link::clock::mono_us;
 use eyepiece_link::proto;
 use eyepiece_link::stats::{Interval, Snapshot};
 use eyepiece_link::{Link, LinkOptions, LogFn};
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Goggles panel dimensions. Sources are scaled on the PC; packed overlays use
 /// their negotiated dimensions instead.
@@ -28,17 +30,40 @@ pub const PANEL_H: u32 = 1080;
 #[derive(Debug, Clone)]
 pub enum SourceKind {
     #[cfg(target_os = "linux")]
-    Kms { device: String, plane: u32, output: Option<String>, simulate: bool },
+    Kms {
+        device: String,
+        plane: u32,
+        output: Option<String>,
+        simulate: bool,
+    },
     #[cfg(all(target_os = "linux", feature = "x11"))]
-    X11 { display: Option<String>, region: Option<(u32, u32, i32, i32)>, vblank_device: String },
+    X11 {
+        display: Option<String>,
+        region: Option<(u32, u32, i32, i32)>,
+        vblank_device: String,
+    },
     #[cfg(all(target_os = "linux", feature = "pipewire"))]
-    PipeWire { restore_token_file: Option<PathBuf>, cursor: bool },
+    PipeWire {
+        restore_token_file: Option<PathBuf>,
+        cursor: bool,
+    },
     #[cfg(windows)]
-    Dxgi { adapter: u32, output: u32, cursor: eyepiece_capture::cursor::CursorMode },
+    Dxgi {
+        adapter: u32,
+        output: u32,
+        cursor: eyepiece_capture::cursor::CursorMode,
+    },
     #[cfg(target_os = "macos")]
-    ScreenCaptureKit { display_id: Option<u32>, cursor: bool },
-    Test { lavfi: Option<String> },
-    File { path: String },
+    ScreenCaptureKit {
+        display_id: Option<u32>,
+        cursor: bool,
+    },
+    Test {
+        lavfi: Option<String>,
+    },
+    File {
+        path: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +86,8 @@ pub struct Config {
     pub scale_mode: String,
     /// false: head tracking only
     pub video: bool,
+    /// Pan a controlled X11 viewport with fresh bridge pose samples.
+    pub head_view: bool,
     /// None: no bridge (encode only, e.g. with `dump`)
     pub link: Option<LinkOptions>,
     pub reconnect: bool,
@@ -82,8 +109,15 @@ impl Config {
     /// Encoded frame size: packed overlay, panel (mono), or side-by-side stereo.
     pub fn frame_size(&self) -> (u32, u32) {
         if let Some(pane) = self.pane {
-            let multiplier = if pane.pane.format == proto::PaneFormat::Bgra { 2 } else { 1 };
-            (u32::from(pane.pane.width) * multiplier, u32::from(pane.pane.height))
+            let multiplier = if pane.pane.format == proto::PaneFormat::Bgra {
+                2
+            } else {
+                1
+            };
+            (
+                u32::from(pane.pane.width) * multiplier,
+                u32::from(pane.pane.height),
+            )
         } else if self.stereo {
             (2 * proto::SBS_EYE_W, proto::SBS_EYE_H)
         } else {
@@ -97,11 +131,59 @@ impl Config {
 pub struct Control {
     pub stop: AtomicBool,
     pub recenter: AtomicBool,
+    /// Low bits: 0 = idle, 1 = bridge recenter request in flight, 2 = waiting
+    /// for a newly received active pose. Upper bits distinguish rapid requests.
+    viewport_recenter_state: AtomicU64,
+    /// Latest PC receipt time observed after the bridge recenter request.
+    viewport_recenter_after_us: AtomicU64,
+    /// Recenter the local head-directed viewport; does not send bridge recenter.
+    pub recenter_viewport: AtomicBool,
     pub idr: AtomicBool,
     /// pending head-tracking change: 0 = none, 1 = off, 2 = on (see [`Control::set_head_tracking`])
     pub head_tracking: AtomicU8,
     pub(crate) capture_updates: Mutex<VecDeque<CaptureUpdate>>,
     pub(crate) gui_updates: Mutex<VecDeque<GuiUpdate>>,
+}
+
+fn validate_head_view(cfg: &Config) -> Result<(), String> {
+    if !cfg.head_view {
+        return Ok(());
+    }
+    if !cfg.video {
+        return Err("head_view requires video capture".into());
+    }
+    #[cfg(all(target_os = "linux", feature = "x11"))]
+    if matches!(&cfg.source, SourceKind::X11 { .. }) {
+        return Ok(());
+    }
+    Err("head_view is available only with the Linux X11 source".into())
+}
+
+#[cfg(all(target_os = "linux", feature = "x11"))]
+fn viewport_pose(
+    snapshot: Option<eyepiece_link::link::PoseSnapshot>,
+    now_us: u64,
+) -> Option<viewport::PoseSample> {
+    let snapshot = snapshot?;
+    if snapshot.pose.active == 0 || snapshot.received_us > now_us {
+        return None;
+    }
+    Some(viewport::PoseSample {
+        // Freshness uses the PC's monotonic receipt time, never device_us.
+        timestamp_ms: snapshot.received_us / 1_000,
+        yaw_degrees: f64::from(snapshot.pose.yaw),
+        pitch_degrees: f64::from(snapshot.pose.pitch),
+    })
+}
+
+#[cfg(all(target_os = "linux", feature = "x11"))]
+fn viewport_recenter_pose(
+    snapshot: Option<eyepiece_link::link::PoseSnapshot>,
+    now_us: u64,
+    after_us: u64,
+) -> Option<viewport::PoseSample> {
+    let snapshot = snapshot.filter(|snapshot| snapshot.received_us > after_us)?;
+    viewport_pose(Some(snapshot), now_us)
 }
 
 pub(crate) struct GuiUpdate {
@@ -120,13 +202,19 @@ pub(crate) struct CaptureUpdate {
 impl Control {
     /// Turn the goggles' head tracking on/off while running; kept across reconnects.
     pub fn set_head_tracking(&self, on: bool) {
-        self.head_tracking.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        self.head_tracking
+            .store(if on { 2 } else { 1 }, Ordering::Relaxed);
     }
 
     pub(crate) fn queue_capture_update(&self, mut update: CaptureUpdate) {
         let mut updates = self.capture_updates.lock().unwrap();
         if let Some(previous) = updates.pop_back() {
-            let CaptureUpdate { source, alpha, pane, complete } = previous;
+            let CaptureUpdate {
+                source,
+                alpha,
+                pane,
+                complete,
+            } = previous;
             update.source = update.source.or(source);
             if update.pane.is_none() {
                 update.pane = pane;
@@ -153,7 +241,11 @@ struct StatsWindow {
 
 impl StatsWindow {
     fn new(duration: f64) -> Self {
-        Self { duration, elapsed: 0.0, intervals: VecDeque::new() }
+        Self {
+            duration,
+            elapsed: 0.0,
+            intervals: VecDeque::new(),
+        }
     }
 
     fn clear(&mut self) {
@@ -164,7 +256,9 @@ impl StatsWindow {
     fn push(&mut self, dt: f64, interval: Interval) -> (Interval, f64) {
         self.intervals.push_back((dt, interval));
         self.elapsed += dt;
-        while self.intervals.len() > 1 && self.elapsed - self.intervals.front().unwrap().0 >= self.duration {
+        while self.intervals.len() > 1
+            && self.elapsed - self.intervals.front().unwrap().0 >= self.duration
+        {
             self.elapsed -= self.intervals.pop_front().unwrap().0;
         }
         let mut combined = Interval::default();
@@ -190,7 +284,12 @@ pub struct Events {
 
 impl Events {
     pub fn new(log: LogFn, stats: Arc<dyn Fn(&Snapshot) + Send + Sync>) -> Events {
-        Events { log, stats, au: None, on_link: None }
+        Events {
+            log,
+            stats,
+            au: None,
+            on_link: None,
+        }
     }
     fn link_changed(&self, l: Option<Arc<Link>>) {
         if let Some(f) = &self.on_link {
@@ -204,7 +303,12 @@ fn make_source(cfg: &Config, _encoder_family: encoder::Family) -> Result<Box<dyn
     let fps = cfg.enc.fps as f64;
     Ok(match &cfg.source {
         #[cfg(target_os = "linux")]
-        SourceKind::Kms { device, plane, output, simulate } => {
+        SourceKind::Kms {
+            device,
+            plane,
+            output,
+            simulate,
+        } => {
             let k = eyepiece_capture::kms::KmsCapture::open(&eyepiece_capture::kms::KmsConfig {
                 device: device.clone(),
                 plane: *plane,
@@ -214,13 +318,21 @@ fn make_source(cfg: &Config, _encoder_family: encoder::Family) -> Result<Box<dyn
                 simulate: *simulate,
             })?;
             if *simulate {
-                Box::new(eyepiece_av::simkms::SimKmsSource::new(k, device, &cfg.enc.vaapi_device)?)
+                Box::new(eyepiece_av::simkms::SimKmsSource::new(
+                    k,
+                    device,
+                    &cfg.enc.vaapi_device,
+                )?)
             } else {
                 Box::new(eyepiece_av::CaptureSource::new(Box::new(k), device))
             }
         }
         #[cfg(all(target_os = "linux", feature = "x11"))]
-        SourceKind::X11 { display, region, vblank_device } => {
+        SourceKind::X11 {
+            display,
+            region,
+            vblank_device,
+        } => {
             let x = eyepiece_capture::x11::X11Capture::open(&eyepiece_capture::x11::X11Config {
                 display: display.clone(),
                 region: *region,
@@ -228,35 +340,67 @@ fn make_source(cfg: &Config, _encoder_family: encoder::Family) -> Result<Box<dyn
                 sync: cfg.sync,
                 vblank_device: vblank_device.clone(),
             })?;
-            Box::new(eyepiece_av::CaptureSource::new(Box::new(x), &cfg.drm_device))
+            Box::new(eyepiece_av::CaptureSource::new(
+                Box::new(x),
+                &cfg.drm_device,
+            ))
         }
         #[cfg(all(target_os = "linux", feature = "pipewire"))]
-        SourceKind::PipeWire { restore_token_file, cursor } => {
-            let p = eyepiece_capture::portal::PipeWireCapture::open(&eyepiece_capture::portal::PipeWireConfig {
-                fps,
-                restore_token_file: restore_token_file.clone(),
-                cursor: *cursor,
-            })?;
-            Box::new(eyepiece_av::CaptureSource::new(Box::new(p), &cfg.drm_device))
+        SourceKind::PipeWire {
+            restore_token_file,
+            cursor,
+        } => {
+            let p = eyepiece_capture::portal::PipeWireCapture::open(
+                &eyepiece_capture::portal::PipeWireConfig {
+                    fps,
+                    restore_token_file: restore_token_file.clone(),
+                    cursor: *cursor,
+                },
+            )?;
+            Box::new(eyepiece_av::CaptureSource::new(
+                Box::new(p),
+                &cfg.drm_device,
+            ))
         }
         #[cfg(windows)]
-        SourceKind::Dxgi { adapter, output, cursor } => {
+        SourceKind::Dxgi {
+            adapter,
+            output,
+            cursor,
+        } => {
             let d = eyepiece_capture::dxgi::DxgiCapture::open(*adapter, *output, fps, *cursor)?;
             Box::new(eyepiece_av::CaptureSource::new(Box::new(d), ""))
         }
         #[cfg(target_os = "macos")]
         SourceKind::ScreenCaptureKit { display_id, cursor } => {
-            let capture = if cfg.pane.is_none_or(|p| p.pane.format == proto::PaneFormat::OpaqueBgra) && _encoder_family == encoder::Family::VideoToolbox && cfg.vf.is_none() && cfg.gpu_scale_cpu_input {
+            let capture = if cfg
+                .pane
+                .is_none_or(|p| p.pane.format == proto::PaneFormat::OpaqueBgra)
+                && _encoder_family == encoder::Family::VideoToolbox
+                && cfg.vf.is_none()
+                && cfg.gpu_scale_cpu_input
+            {
                 eyepiece_capture::screencapturekit::ScreenCapture::open_native(
-                    *display_id, cfg.enc.fps, *cursor, cfg.frame_size(), cfg.letterbox,
+                    *display_id,
+                    cfg.enc.fps,
+                    *cursor,
+                    cfg.frame_size(),
+                    cfg.letterbox,
                 )?
             } else {
-                eyepiece_capture::screencapturekit::ScreenCapture::open(*display_id, cfg.enc.fps, *cursor)?
+                eyepiece_capture::screencapturekit::ScreenCapture::open(
+                    *display_id,
+                    cfg.enc.fps,
+                    *cursor,
+                )?
             };
             Box::new(eyepiece_av::CaptureSource::new(Box::new(capture), ""))
         }
         SourceKind::Test { lavfi } => {
-            let (w, h) = cfg.pane.map_or_else(|| cfg.frame_size(), |p| (u32::from(p.pane.width), u32::from(p.pane.height)));
+            let (w, h) = cfg.pane.map_or_else(
+                || cfg.frame_size(),
+                |p| (u32::from(p.pane.width), u32::from(p.pane.height)),
+            );
             // stereo test pattern: the same scene per eye, the right eye mirrored, so a
             // swapped or duplicated eye is obvious
             let sbs = format!(
@@ -265,10 +409,69 @@ fn make_source(cfg: &Config, _encoder_family: encoder::Family) -> Result<Box<dyn
                 cfg.enc.fps
             );
             let lavfi = lavfi.clone().or(cfg.stereo.then_some(sbs));
-            Box::new(eyepiece_av::TestSource::new(w, h, cfg.enc.fps, lavfi.as_deref())?)
+            Box::new(eyepiece_av::TestSource::new(
+                w,
+                h,
+                cfg.enc.fps,
+                lavfi.as_deref(),
+            )?)
         }
         SourceKind::File { path } => Box::new(eyepiece_av::FileSource::new(path, cfg.enc.fps)?),
     })
+}
+
+#[cfg(all(target_os = "linux", feature = "x11"))]
+fn make_head_view_source(
+    cfg: &Config,
+    fps: f64,
+) -> Result<
+    (
+        Box<dyn Source>,
+        eyepiece_capture::x11::X11Origin,
+        viewport::Controller,
+    ),
+    String,
+> {
+    let SourceKind::X11 {
+        display,
+        region,
+        vblank_device,
+    } = &cfg.source
+    else {
+        return Err("head_view is available only with the Linux X11 source".into());
+    };
+    let (width, height) = region
+        .map(|(width, height, _, _)| (width, height))
+        .unwrap_or((PANEL_W, PANEL_H));
+    let capture_cfg = eyepiece_capture::x11::X11Config {
+        display: display.clone(),
+        // Head view uses the existing region's dimensions, not its fixed origin.
+        region: Some((width, height, 0, 0)),
+        fps,
+        sync: cfg.sync,
+        vblank_device: vblank_device.clone(),
+    };
+    let (capture, origin) = eyepiece_capture::x11::X11Capture::open_controlled(&capture_cfg)?;
+    let (max_x, max_y) = origin.max_origin();
+    let mut controller = viewport::Controller::new(
+        viewport::Size {
+            width: max_x.saturating_add(width),
+            height: max_y.saturating_add(height),
+        },
+        viewport::Size { width, height },
+        viewport::Config::default(),
+    )
+    .map_err(|error| format!("head_view controller: {error:?}"))?;
+    let initial = controller.update(0, None);
+    origin.set_origin(initial.x, initial.y);
+    Ok((
+        Box::new(eyepiece_av::CaptureSource::new(
+            Box::new(capture),
+            &cfg.drm_device,
+        )),
+        origin,
+        controller,
+    ))
 }
 
 struct Pending {
@@ -283,15 +486,26 @@ struct Pending {
 fn stream_config(cfg: &Config, codec: u8) -> proto::StreamConfig {
     proto::StreamConfig {
         codec,
-        layout: if cfg.stereo { proto::EP_LAYOUT_SBS } else { proto::EP_LAYOUT_MONO },
+        layout: if cfg.stereo {
+            proto::EP_LAYOUT_SBS
+        } else {
+            proto::EP_LAYOUT_MONO
+        },
         pane: cfg.pane.map(|p| p.pane),
     }
 }
 
 /// Connect and configure the stream (the bridge refuses video until it is acknowledged).
-fn connect(cfg: &mut Config, enc: &EncoderConfig, ev: &Events) -> Result<Option<Arc<Link>>, String> {
-    let Some(lo) = cfg.link.clone() else { return Ok(None) };
-    let l = Link::connect(&lo, ev.log.clone())?;
+fn connect(
+    cfg: &mut Config,
+    enc: &EncoderConfig,
+    ev: &Events,
+    pose_feed: Option<Arc<Mutex<Option<eyepiece_link::link::PoseSnapshot>>>>,
+) -> Result<Option<Arc<Link>>, String> {
+    let Some(lo) = cfg.link.clone() else {
+        return Ok(None);
+    };
+    let l = Link::connect_with_pose_feed(&lo, ev.log.clone(), pose_feed)?;
     if let Some(options) = cfg.link.as_mut() {
         options.transport = l.selected_transport();
     }
@@ -302,7 +516,10 @@ fn connect(cfg: &mut Config, enc: &EncoderConfig, ev: &Events) -> Result<Option<
     }
     if l.info().is_none() {
         l.close();
-        return Err("bridge did not provide compatible protobuf protocol information; update the bridge".into());
+        return Err(
+            "bridge did not provide compatible protobuf protocol information; update the bridge"
+                .into(),
+        );
     }
     let flags = l.info().map_or(0, |i| i.flags);
     let configured = configure_link(&l, cfg, enc, flags);
@@ -319,9 +536,13 @@ fn connect(cfg: &mut Config, enc: &EncoderConfig, ev: &Events) -> Result<Option<
 fn configure_link(l: &Link, cfg: &Config, enc: &EncoderConfig, flags: u32) -> Result<(), String> {
     if cfg.gui_opacity != 0 {
         if flags & proto::EP_INFO_GUI_ALPHA == 0 {
-            return Err("this bridge cannot show the goggles' UI (no GUI_ALPHA); use --gui-opacity 0".into());
+            return Err(
+                "this bridge cannot show the goggles' UI (no GUI_ALPHA); use --gui-opacity 0"
+                    .into(),
+            );
         }
-        l.set_gui_alpha(gui_alpha(cfg.gui_opacity), Duration::from_secs(3)).map_err(|e| format!("GUI opacity: {e}"))?;
+        l.set_gui_alpha(gui_alpha(cfg.gui_opacity), Duration::from_secs(3))
+            .map_err(|e| format!("GUI opacity: {e}"))?;
     }
     if !cfg.video {
         return Ok(());
@@ -335,7 +556,8 @@ fn configure_link(l: &Link, cfg: &Config, enc: &EncoderConfig, flags: u32) -> Re
         if flags & proto::EP_INFO_PANE_ALPHA == 0 {
             return Err("this bridge cannot change the pane opacity (no PANE_ALPHA)".into());
         }
-        l.set_pane_alpha(gui_alpha(cfg.pane_opacity), Duration::from_secs(3)).map_err(|e| format!("pane opacity: {e}"))?;
+        l.set_pane_alpha(gui_alpha(cfg.pane_opacity), Duration::from_secs(3))
+            .map_err(|e| format!("pane opacity: {e}"))?;
     }
     Ok(())
 }
@@ -345,6 +567,7 @@ fn gui_alpha(opacity: u8) -> u8 {
 }
 
 pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String> {
+    validate_head_view(&cfg)?;
     if cfg.gui_opacity > 100 || cfg.pane_opacity > 100 {
         return Err("GUI and pane opacity must be between 0 and 100".into());
     }
@@ -352,25 +575,60 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
         return Err("pane opacity requires GFX1 video output".into());
     }
     if let Some(pane) = cfg.pane {
-        if cfg.stereo || !cfg.video || (pane.pane.format == proto::PaneFormat::Bgra && cfg.vf.is_some())
-            || !matches!(pane.pane.format, proto::PaneFormat::Bgra | proto::PaneFormat::OpaqueBgra)
+        if cfg.stereo
+            || !cfg.video
+            || (pane.pane.format == proto::PaneFormat::Bgra && cfg.vf.is_some())
+            || !matches!(
+                pane.pane.format,
+                proto::PaneFormat::Bgra | proto::PaneFormat::OpaqueBgra
+            )
         {
-            return Err("GFX1 output requires mono video; transparency does not support custom filters".into());
+            return Err(
+                "GFX1 output requires mono video; transparency does not support custom filters"
+                    .into(),
+            );
         }
-        pane.pane.payload(proto::Info {
-            fb_w: PANEL_W as u16, fb_h: PANEL_H as u16,
-            flags: proto::EP_INFO_PANE_BGRA | proto::EP_INFO_PANE_OPAQUE_BGRA, ..proto::Info::default()
-        }).map_err(str::to_string)?;
+        pane.pane
+            .payload(proto::Info {
+                fb_w: PANEL_W as u16,
+                fb_h: PANEL_H as u16,
+                flags: proto::EP_INFO_PANE_BGRA | proto::EP_INFO_PANE_OPAQUE_BGRA,
+                ..proto::Info::default()
+            })
+            .map_err(str::to_string)?;
         pane.pane.encoded_size().map_err(str::to_string)?;
     }
     let log = ev.log.clone();
     let pc_stats = Arc::new(Mutex::new(Interval::default()));
 
-    let enc_name = if cfg.video { encoder::resolve(&cfg.enc.encoder, cfg.enc.codec, &cfg.enc.vaapi_device)? } else { String::new() };
+    let enc_name = if cfg.video {
+        encoder::resolve(&cfg.enc.encoder, cfg.enc.codec, &cfg.enc.vaapi_device)?
+    } else {
+        String::new()
+    };
     let family = encoder::family(&enc_name);
 
     // ---- source first: its refresh rate decides the real frame rate ----
-    let mut src = if cfg.video { Some(make_source(&cfg, family)?) } else { None };
+    #[cfg(all(target_os = "linux", feature = "x11"))]
+    let mut viewport_control = None;
+    let mut src = if cfg.video {
+        if cfg.head_view {
+            #[cfg(all(target_os = "linux", feature = "x11"))]
+            {
+                let (source, origin, controller) = make_head_view_source(&cfg, cfg.enc.fps as f64)?;
+                viewport_control = Some((origin, controller));
+                Some(source)
+            }
+            #[cfg(not(all(target_os = "linux", feature = "x11")))]
+            {
+                return Err("head_view is available only with the Linux X11 source".into());
+            }
+        } else {
+            Some(make_source(&cfg, family)?)
+        }
+    } else {
+        None
+    };
     if let Some(s) = &src {
         log(format!("source: {}", s.describe()));
         if let Some(r) = s.refresh_hz() {
@@ -387,8 +645,13 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
         }
     }
     let enc_settings = cfg.enc.clone();
-    let link: Arc<Mutex<Option<Arc<Link>>>> =
-        Arc::new(Mutex::new(connect(&mut cfg, &enc_settings, &ev)?));
+    let pose_feed = cfg.head_view.then(|| Arc::new(Mutex::new(None)));
+    let link: Arc<Mutex<Option<Arc<Link>>>> = Arc::new(Mutex::new(connect(
+        &mut cfg,
+        &enc_settings,
+        &ev,
+        pose_feed.clone(),
+    )?));
 
     // ---- stats thread ----
     {
@@ -443,7 +706,13 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
                     iv.cap_enc = pc.cap_enc;
                     iv.enc = pc.enc;
                     let rtt = l.as_ref().and_then(|l| l.shared.rtt_us());
-                    let pose = l.as_ref().and_then(|l| l.shared.last_pose.lock().unwrap().map(|p| (p.yaw, p.pitch)));
+                    let pose = l.as_ref().and_then(|l| {
+                        l.shared
+                            .last_pose
+                            .lock()
+                            .unwrap()
+                            .map(|snapshot| (snapshot.pose.yaw, snapshot.pose.pitch))
+                    });
                     if let Some(history) = &mut history {
                         let (combined, history_s) = history.push(dt, iv);
                         let mut snapshot = Snapshot::from_interval(&combined, history_s, rtt, pose);
@@ -476,7 +745,10 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
         gpu_scale_cpu_input: cfg.gpu_scale_cpu_input,
         extra_vf: cfg.vf.clone(),
         scale_mode: cfg.scale_mode.clone(),
-        packed_alpha: cfg.pane.filter(|p| p.pane.format == proto::PaneFormat::Bgra).map(|p| p.alpha),
+        packed_alpha: cfg
+            .pane
+            .filter(|p| p.pane.format == proto::PaneFormat::Bgra)
+            .map(|p| p.alpha),
     };
 
     // ---- stage A (own thread): capture when due + convert on the GPU ----
@@ -486,6 +758,8 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
     let slot = Arc::new(Slot::default());
     let need_idr = Arc::new(AtomicBool::new(true));
     let conv_fps = cfg.enc.fps;
+    #[cfg(all(target_os = "linux", feature = "x11"))]
+    let capture_pose_feed = pose_feed.clone();
     let stage_a = src.take().map(|mut src| {
         let slot = slot.clone();
         let ctl = ctl.clone();
@@ -493,6 +767,10 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
         let pc_stats = pc_stats.clone();
         let log = log.clone();
         let mut capture_cfg = cfg.clone();
+        #[cfg(all(target_os = "linux", feature = "x11"))]
+        let mut viewport_control = viewport_control;
+        #[cfg(all(target_os = "linux", feature = "x11"))]
+        let pose_feed = capture_pose_feed;
         std::thread::Builder::new()
             .name("ep-capture".into())
             .spawn(move || {
@@ -501,6 +779,48 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
                 let mut described = false;
                 let r: Result<(), String> = (|| {
                     while !ctl.stop.load(Ordering::Relaxed) {
+                        #[cfg(all(target_os = "linux", feature = "x11"))]
+                        if let Some((origin, controller)) = &mut viewport_control {
+                            let now_us = mono_us();
+                            let snapshot = pose_feed
+                                .as_ref()
+                                .and_then(|feed| *feed.lock().unwrap());
+                            let now_ms = now_us / 1_000;
+                            if snapshot.is_some_and(|snapshot| snapshot.pose.active == 0) {
+                                controller.invalidate();
+                            }
+                            let recenter_state =
+                                ctl.viewport_recenter_state.load(Ordering::Acquire);
+                            if recenter_state & 0b11 == 2 {
+                                let after_us =
+                                    ctl.viewport_recenter_after_us.load(Ordering::Relaxed);
+                                if let Some(sample) =
+                                    viewport_recenter_pose(snapshot, now_us, after_us)
+                                {
+                                    if controller.reanchor(now_ms, sample) {
+                                        let _ = ctl.viewport_recenter_state.compare_exchange(
+                                            recenter_state,
+                                            recenter_state & !0b11,
+                                            Ordering::AcqRel,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                }
+                            }
+                            if ctl.recenter_viewport.swap(false, Ordering::Relaxed) {
+                                controller.recenter_view(now_ms, viewport_pose(snapshot, now_us));
+                                log("viewport recentered".into());
+                            }
+                            let recenter_pending =
+                                ctl.viewport_recenter_state.load(Ordering::Acquire) & 0b11 != 0;
+                            let pose = if recenter_pending {
+                                None
+                            } else {
+                                viewport_pose(snapshot, now_us)
+                            };
+                            let next = controller.update(now_ms, pose);
+                            origin.set_origin(next.x, next.y);
+                        }
                         let update = ctl.capture_updates.lock().unwrap().pop_front();
                         if let Some(update) = update {
                             let CaptureUpdate { source, alpha, pane, complete } = update;
@@ -513,6 +833,9 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
                                 }
                                 let mut candidate_cfg = capture_cfg.clone();
                                 let source_changed = source.is_some();
+                                if source_changed && candidate_cfg.head_view {
+                                    return Err("changing the capture source while head_view is active requires a restart".into());
+                                }
                                 if let Some(source) = source {
                                     candidate_cfg.source = source;
                                 }
@@ -630,7 +953,9 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
                     ev.link_changed(None);
                     if !cfg.reconnect {
                         if cfg.pane.is_some() {
-                            return Err("pane connection lost; check data-link and bridge logs".into());
+                            return Err(
+                                "pane connection lost; check data-link and bridge logs".into()
+                            );
                         }
                         return Ok(());
                     }
@@ -638,18 +963,58 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
                     continue;
                 }
                 if ctl.recenter.swap(false, Ordering::Relaxed) {
-                    let _ = l.recenter();
+                    let recenter_token = if cfg.head_view {
+                        // Pause pose-driven viewport updates across the request;
+                        // old or in-flight samples must not become the new anchor.
+                        let previous = ctl.viewport_recenter_state.load(Ordering::Relaxed);
+                        let token = (previous & !0b11).wrapping_add(4) | 1;
+                        ctl.viewport_recenter_state.store(token, Ordering::Release);
+                        Some(token)
+                    } else {
+                        None
+                    };
+                    let result = l.recenter();
+                    if let Some(token) = recenter_token {
+                        if result.is_ok() {
+                            let after_us = pose_feed
+                                .as_ref()
+                                .and_then(|feed| *feed.lock().unwrap())
+                                .map_or_else(mono_us, |snapshot| snapshot.received_us);
+                            ctl.viewport_recenter_after_us
+                                .store(after_us, Ordering::Relaxed);
+                            let _ = ctl.viewport_recenter_state.compare_exchange(
+                                token,
+                                token | 2,
+                                Ordering::Release,
+                                Ordering::Relaxed,
+                            );
+                        } else {
+                            let _ = ctl.viewport_recenter_state.compare_exchange(
+                                token,
+                                token & !0b11,
+                                Ordering::Release,
+                                Ordering::Relaxed,
+                            );
+                        }
+                    }
                     log("recenter sent".into());
                 }
                 let ht = ctl.head_tracking.swap(0, Ordering::Relaxed);
                 if ht != 0 && (ht == 2) != head_tracking {
                     head_tracking = ht == 2;
                     let _ = l.set_head_tracking(head_tracking);
-                    log(format!("head tracking {}", if head_tracking { "on" } else { "off" }));
+                    log(format!(
+                        "head tracking {}",
+                        if head_tracking { "on" } else { "off" }
+                    ));
                 }
                 let update = ctl.gui_updates.lock().unwrap().pop_front();
                 if let Some(update) = update {
-                    let name = if update.pane { "pane opacity" } else { "GUI opacity" };
+                    let name = if update.pane {
+                        "pane opacity"
+                    } else {
+                        "GUI opacity"
+                    };
                     let result = if update.opacity > 100 {
                         Err(format!("{name} must be between 0 and 100"))
                     } else if update.pane {
@@ -660,7 +1025,11 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
                             .map_err(|e| format!("{name}: {e}"))
                     };
                     if result.is_ok() {
-                        if update.pane { cfg.pane_opacity = update.opacity } else { cfg.gui_opacity = update.opacity }
+                        if update.pane {
+                            cfg.pane_opacity = update.opacity
+                        } else {
+                            cfg.gui_opacity = update.opacity
+                        }
                     }
                     (update.complete)(result);
                 }
@@ -678,7 +1047,7 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
                     lo.connect_timeout = Duration::from_millis(500);
                     lo.head_tracking = head_tracking;
                 }
-                match connect(&mut c2, &cfg.enc, &ev) {
+                match connect(&mut c2, &cfg.enc, &ev, pose_feed.clone()) {
                     Ok(Some(l)) => {
                         *link.lock().unwrap() = Some(l);
                         need_idr.store(true, Ordering::Relaxed); // the bridge waits for an IDR
@@ -699,7 +1068,8 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            let key_req = cur.as_ref().is_some_and(|l| l.take_key_request()) || ctl.idr.swap(false, Ordering::Relaxed);
+            let key_req = cur.as_ref().is_some_and(|l| l.take_key_request())
+                || ctl.idr.swap(false, Ordering::Relaxed);
             if key_req && !need_idr.swap(true, Ordering::Relaxed) {
                 log("IDR requested (bridge resync)".into());
             }
@@ -723,7 +1093,9 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
                         return Err("bridge is disconnected".into());
                     }
                     // SAFETY: the converted frame and its optional hardware context are live.
-                    let encoder = unsafe { Encoder::open(&cfg.enc, &enc_name, &it.frame, (*it.frame.0).hw_frames_ctx) }?;
+                    let encoder = unsafe {
+                        Encoder::open(&cfg.enc, &enc_name, &it.frame, (*it.frame.0).hw_frames_ctx)
+                    }?;
                     if let Some(l) = &cur {
                         l.configure(stream, Duration::from_secs(5))
                             .map_err(|e| format!("bridge reconfiguration: {e}"))?;
@@ -750,7 +1122,9 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
             let frame = it.frame;
             if enc.is_none() {
                 // SAFETY: frame.0 is a live AVFrame; its hw_frames_ctx is null or valid.
-                let e = unsafe { Encoder::open(&cfg.enc, &enc_name, &frame, (*frame.0).hw_frames_ctx) }?;
+                let e = unsafe {
+                    Encoder::open(&cfg.enc, &enc_name, &frame, (*frame.0).hw_frames_ctx)
+                }?;
                 log(format!("encoder: {}", e.description));
                 enc = Some(e);
             }
@@ -760,16 +1134,26 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
                 pts = last_pts + 1;
             }
             last_pts = pts;
-            pending.push_back(Pending { pts, t_cap: it.t_cap, t_conv: it.t_conv, t_conv_done: it.t_conv_done, t_enc_in });
+            pending.push_back(Pending {
+                pts,
+                t_cap: it.t_cap,
+                t_conv: it.t_conv,
+                t_conv_done: it.t_conv_done,
+                t_enc_in,
+            });
             while pending.len() > 32 {
                 pending.pop_front();
             }
             let idr_now = need_idr.load(Ordering::Relaxed);
-            enc.as_mut().unwrap().encode(frame, pts, idr_now, &mut pkts)?;
+            enc.as_mut()
+                .unwrap()
+                .encode(frame, pts, idr_now, &mut pkts)?;
             let t_enc_out = mono_us();
 
             for p in pkts.drain(..) {
-                let Some(i) = pending.iter().position(|x| x.pts == p.pts) else { continue };
+                let Some(i) = pending.iter().position(|x| x.pts == p.pts) else {
+                    continue;
+                };
                 let meta = pending.remove(i).unwrap();
                 if idr_now && p.key {
                     need_idr.store(false, Ordering::Relaxed);
@@ -802,9 +1186,13 @@ pub fn run(mut cfg: Config, ctl: Arc<Control>, ev: Events) -> Result<(), String>
                     pv.feed(&p.data);
                 }
                 if let Some(tap) = &ev.au {
-                    let packed = cfg.pane.is_some_and(|pane| pane.pane.format == proto::PaneFormat::Bgra);
+                    let packed = cfg
+                        .pane
+                        .is_some_and(|pane| pane.pane.format == proto::PaneFormat::Bgra);
                     tap(&p.data, p.key, packed, preview_reset);
-                    if p.key { preview_reset = false; }
+                    if p.key {
+                        preview_reset = false;
+                    }
                 }
             }
         }
@@ -863,7 +1251,11 @@ impl Slot {
     fn take(&self, timeout: Duration) -> Taken {
         let mut g = self.m.lock().unwrap();
         if g.0.is_none() && g.1.is_none() && !timeout.is_zero() {
-            g = self.cv.wait_timeout_while(g, timeout, |g| g.0.is_none() && g.1.is_none()).unwrap().0;
+            g = self
+                .cv
+                .wait_timeout_while(g, timeout, |g| g.0.is_none() && g.1.is_none())
+                .unwrap()
+                .0;
         }
         if let Some(it) = g.0.take() {
             return Taken::Item(it);
@@ -873,12 +1265,137 @@ impl Slot {
             None => Taken::Empty,
         }
     }
-
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", feature = "x11"))]
+    #[test]
+    fn viewport_freshness_uses_pc_arrival_time_and_requires_active_pose() {
+        let snapshot = eyepiece_link::link::PoseSnapshot {
+            pose: proto::Pose {
+                t_dev_us: u64::MAX,
+                yaw: 25.0,
+                pitch: -4.0,
+                active: 1,
+                ..proto::Pose::default()
+            },
+            received_us: 900_000,
+        };
+        let sample = viewport_pose(Some(snapshot), 950_000).unwrap();
+        assert_eq!(sample.timestamp_ms, 900);
+        assert_eq!((sample.yaw_degrees, sample.pitch_degrees), (25.0, -4.0));
+
+        let mut controller = viewport::Controller::new(
+            viewport::Size {
+                width: 3_000,
+                height: 1_500,
+            },
+            viewport::Size {
+                width: 1_920,
+                height: 1_080,
+            },
+            viewport::Config {
+                stale_timeout_ms: 100,
+                ..viewport::Config::default()
+            },
+        )
+        .unwrap();
+        let first = controller.update(950, Some(sample));
+        assert_eq!(first, viewport::Origin { x: 540, y: 210 });
+        assert_eq!(
+            controller.update(1_001, viewport_pose(Some(snapshot), 1_001_000)),
+            first
+        );
+        assert_eq!(controller.update(1_001, None), first);
+        assert!(viewport_pose(Some(snapshot), 899_999).is_none());
+
+        let inactive = eyepiece_link::link::PoseSnapshot {
+            pose: proto::Pose {
+                active: 0,
+                ..snapshot.pose
+            },
+            ..snapshot
+        };
+        assert!(viewport_pose(Some(inactive), 950_000).is_none());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "x11"))]
+    #[test]
+    fn bridge_recenter_waits_for_a_new_pc_received_pose_and_preserves_viewport() {
+        let mut controller = viewport::Controller::new(
+            viewport::Size {
+                width: 3_000,
+                height: 1_500,
+            },
+            viewport::Size {
+                width: 1_920,
+                height: 1_080,
+            },
+            viewport::Config {
+                gain_x: 20.0,
+                stale_timeout_ms: 500,
+                ..viewport::Config::default()
+            },
+        )
+        .unwrap();
+        let initial = eyepiece_link::link::PoseSnapshot {
+            pose: proto::Pose {
+                yaw: 0.0,
+                active: 1,
+                ..proto::Pose::default()
+            },
+            received_us: 1_000_000,
+        };
+        controller.update(1_000, viewport_pose(Some(initial), 1_000_000));
+        let before_recenter = eyepiece_link::link::PoseSnapshot {
+            pose: proto::Pose {
+                yaw: 10.0,
+                active: 1,
+                ..proto::Pose::default()
+            },
+            received_us: 1_010_000,
+        };
+        let moved = controller.update(1_010, viewport_pose(Some(before_recenter), 1_010_000));
+        assert_eq!(moved.x, 740);
+
+        // The current/old sample must not anchor to the bridge's new neutral.
+        let after_us = before_recenter.received_us;
+        assert!(viewport_recenter_pose(Some(before_recenter), 1_011_000, after_us).is_none());
+        assert_eq!(controller.update(1_011, None), moved);
+
+        let newly_received = eyepiece_link::link::PoseSnapshot {
+            pose: proto::Pose {
+                yaw: 0.0,
+                active: 1,
+                ..proto::Pose::default()
+            },
+            received_us: 1_020_000,
+        };
+        let sample = viewport_recenter_pose(Some(newly_received), 1_020_000, after_us).unwrap();
+        assert!(controller.reanchor(1_020, sample));
+        assert_eq!(controller.update(1_020, Some(sample)), moved);
+        assert_eq!(
+            controller.update(
+                1_021,
+                viewport_recenter_pose(
+                    Some(eyepiece_link::link::PoseSnapshot {
+                        pose: proto::Pose {
+                            yaw: 1.0,
+                            active: 1,
+                            ..newly_received.pose
+                        },
+                        received_us: 1_021_000,
+                    }),
+                    1_021_000,
+                    after_us,
+                ),
+            ),
+            viewport::Origin { x: 760, y: moved.y }
+        );
+    }
 
     #[test]
     fn gui_opacity_scales_to_full_alpha_range() {
@@ -896,18 +1413,33 @@ mod tests {
         // USB: the bridge is launched (without head tracking) for every connection; TCP: a bridge
         // started with -p at EYEPIECE_TEST_BRIDGE
         let addr = std::env::var("EYEPIECE_TEST_BRIDGE").unwrap_or_default();
-        let transport = match std::env::var("EYEPIECE_TEST_TRANSPORT").as_deref().unwrap_or("usb") {
+        let transport = match std::env::var("EYEPIECE_TEST_TRANSPORT")
+            .as_deref()
+            .unwrap_or("usb")
+        {
             "tcp" => eyepiece_link::LinkTransport::Tcp,
-            "usb" => eyepiece_link::LinkTransport::Usb { serial: None, launch: Some(vec!["-1".into(), "-H".into()]) },
+            "usb" => eyepiece_link::LinkTransport::Usb {
+                serial: None,
+                launch: Some(vec!["-1".into(), "-H".into()]),
+            },
             value => panic!("unsupported EYEPIECE_TEST_TRANSPORT: {value}"),
         };
         let codec = std::env::var("EYEPIECE_TEST_CODEC").unwrap_or_else(|_| "h264".into());
         let stress = std::env::var_os("EYEPIECE_TEST_EDGE_STRESS").is_some();
         let args = crate::cli::Args {
-            source: "test".into(), no_connect: true,
-            pane: Some(if stress { "1178x736+100+100" } else { "640x480+100+100" }.into()),
+            source: "test".into(),
+            no_connect: true,
+            pane: Some(
+                if stress {
+                    "1178x736+100+100"
+                } else {
+                    "640x480+100+100"
+                }
+                .into(),
+            ),
             encoder: if stress { "videotoolbox" } else { "software" }.into(),
-            codec, fps: if stress { 88 } else { 10 },
+            codec,
+            fps: if stress { 88 } else { 10 },
             lavfi: stress.then(|| "testsrc2=size=1920x1080:rate=88".into()),
             color_key: stress.then(|| "00ff00".into()),
             ..crate::cli::Args::default()
@@ -918,32 +1450,51 @@ mod tests {
         cfg.reconnect = true;
         cfg.stop_bridge = true;
         cfg.link = Some(LinkOptions {
-            addr, transport,
-            connect_timeout: Duration::from_secs(3), opentrack: None, print_pose: false, head_tracking: false,
+            addr,
+            transport,
+            connect_timeout: Duration::from_secs(3),
+            opentrack: None,
+            print_pose: false,
+            head_tracking: false,
+            head_view: false,
         });
         let ctl = Arc::new(Control::default());
         let worker_ctl = ctl.clone();
         let (stats_tx, stats_rx) = mpsc::channel();
         let (link_tx, link_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let mut events = Events::new(log, Arc::new(move |stats| {
-                let _ = stats_tx.send(stats.shown_fps);
-            }));
+            let mut events = Events::new(
+                log,
+                Arc::new(move |stats| {
+                    let _ = stats_tx.send(stats.shown_fps);
+                }),
+            );
             events.on_link = Some(Arc::new(move |link| {
-                if let Some(link) = link { let _ = link_tx.send(link); }
+                if let Some(link) = link {
+                    let _ = link_tx.send(link);
+                }
             }));
             run(cfg, worker_ctl, events)
         });
         let link = link_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(link.info().is_some_and(|info| info.flags & proto::EP_INFO_RECONFIG != 0));
-        assert!(link.info().is_some_and(|info| info.flags & proto::EP_INFO_PANE_ALPHA != 0));
+        assert!(link
+            .info()
+            .is_some_and(|info| info.flags & proto::EP_INFO_RECONFIG != 0));
+        assert!(link
+            .info()
+            .is_some_and(|info| info.flags & proto::EP_INFO_PANE_ALPHA != 0));
         let wait_for_frames = |link: &Arc<Link>| {
             let deadline = Instant::now() + Duration::from_secs(12);
             let mut intervals = 0;
             while Instant::now() < deadline {
-                if stats_rx.recv_timeout(Duration::from_secs(1)).is_ok_and(|fps| fps > 0.0) {
+                if stats_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .is_ok_and(|fps| fps > 0.0)
+                {
                     intervals += 1;
-                    if intervals >= 3 { return; }
+                    if intervals >= 3 {
+                        return;
+                    }
                 }
                 assert!(link.alive(), "bridge disconnected while waiting for frames");
             }
@@ -961,7 +1512,8 @@ mod tests {
                 (1218, 722, 702, 358, proto::PaneFormat::Bgra),
                 (742, 344, 1178, 736, proto::PaneFormat::Bgra),
                 (100, 100, 1178, 736, proto::PaneFormat::Bgra),
-            ].repeat(3)
+            ]
+            .repeat(3)
         } else {
             vec![
                 (200, 150, 640, 480, proto::PaneFormat::OpaqueBgra),
@@ -971,31 +1523,63 @@ mod tests {
                 (100, 100, 640, 480, proto::PaneFormat::OpaqueBgra),
                 (0, 0, 1920, 1080, proto::PaneFormat::OpaqueBgra),
                 (480, 270, 960, 540, proto::PaneFormat::OpaqueBgra),
-            ].repeat(3)
+            ]
+            .repeat(3)
         };
         for (index, (x, y, width, height, format)) in changes.into_iter().enumerate() {
             let pane = PaneConfig {
-                pane: proto::Pane { x, y, width, height, format },
-                alpha: PackedAlpha::ColorKey { rgb: 0x00ff00, similarity: 0.1, blend: 0.0, source_alpha: false },
+                pane: proto::Pane {
+                    x,
+                    y,
+                    width,
+                    height,
+                    format,
+                },
+                alpha: PackedAlpha::ColorKey {
+                    rgb: 0x00ff00,
+                    similarity: 0.1,
+                    blend: 0.0,
+                    source_alpha: false,
+                },
             };
             let done = done_tx.clone();
             let start = Instant::now();
             ctl.queue_capture_update(CaptureUpdate {
-                source: None, alpha: None, pane: Some(pane),
-                complete: Box::new(move |result| { let _ = done.send(result); }),
+                source: None,
+                alpha: None,
+                pane: Some(pane),
+                complete: Box::new(move |result| {
+                    let _ = done.send(result);
+                }),
             });
-            done_rx.recv_timeout(Duration::from_secs(15)).unwrap().unwrap();
-            eprintln!("reconfigured {width}x{height}+{x}+{y} {format:?} in {:?}", start.elapsed());
+            done_rx
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .unwrap();
+            eprintln!(
+                "reconfigured {width}x{height}+{x}+{y} {format:?} in {:?}",
+                start.elapsed()
+            );
             while stats_rx.try_recv().is_ok() {}
             wait_for_frames(&link);
             for pane in [false, true] {
-                let opacity = if pane { [0, 50, 100][index % 3] } else { [50, 0, 100][index % 3] };
+                let opacity = if pane {
+                    [0, 50, 100][index % 3]
+                } else {
+                    [50, 0, 100][index % 3]
+                };
                 let (done, applied) = mpsc::channel();
                 ctl.gui_updates.lock().unwrap().push_back(GuiUpdate {
-                    opacity, pane,
-                    complete: Box::new(move |result| { let _ = done.send(result); }),
+                    opacity,
+                    pane,
+                    complete: Box::new(move |result| {
+                        let _ = done.send(result);
+                    }),
                 });
-                applied.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                applied
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
             }
             while stats_rx.try_recv().is_ok() {}
             wait_for_frames(&link);
@@ -1027,7 +1611,11 @@ mod tests {
                 assert!(!codec.is_null());
                 let mut decoder = avcodec_alloc_context3(codec);
                 assert!(!decoder.is_null());
-                check(avcodec_open2(decoder, codec, std::ptr::null_mut()), "open decoder").unwrap();
+                check(
+                    avcodec_open2(decoder, codec, std::ptr::null_mut()),
+                    "open decoder",
+                )
+                .unwrap();
                 let mut packet = av_packet_alloc();
                 assert!(!packet.is_null());
                 check(av_new_packet(packet, data.len() as i32), "allocate packet").unwrap();
@@ -1047,60 +1635,102 @@ mod tests {
         let bridge = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let info = proto::wire::Info {
-                version: proto::EP_VERSION, framebuffer_width: 1920, framebuffer_height: 1080,
-                flags: proto::EP_INFO_PANE_BGRA | proto::EP_INFO_PANE_OPAQUE_BGRA | proto::EP_INFO_RECONFIG | proto::EP_INFO_PANE_ALPHA,
+                version: proto::EP_VERSION,
+                framebuffer_width: 1920,
+                framebuffer_height: 1080,
+                flags: proto::EP_INFO_PANE_BGRA
+                    | proto::EP_INFO_PANE_OPAQUE_BGRA
+                    | proto::EP_INFO_RECONFIG
+                    | proto::EP_INFO_PANE_ALPHA,
                 ..Default::default()
             };
-            socket.write_all(&proto::bridge_frame(proto::wire::envelope::Message::Info(info)).unwrap()).unwrap();
+            socket
+                .write_all(
+                    &proto::bridge_frame(proto::wire::envelope::Message::Info(info)).unwrap(),
+                )
+                .unwrap();
             let mut pending_video = true;
             let mut requests = 0;
             loop {
                 let mut header = [0u8; 4];
-                if socket.read_exact(&mut header).is_err() { break; }
+                if socket.read_exact(&mut header).is_err() {
+                    break;
+                }
                 let len = u32::from_be_bytes(header) as usize;
                 let mut payload = vec![0; len];
-                if socket.read_exact(&mut payload).is_err() { break; }
+                if socket.read_exact(&mut payload).is_err() {
+                    break;
+                }
                 let packet = proto::wire::Envelope::decode(&payload[..]).unwrap();
                 match packet.message {
                     Some(proto::wire::envelope::Message::Video(video)) if pending_video => {
-                        bridge_tx.send(BridgeEvent::Video(video.key, video.access_unit)).unwrap();
+                        bridge_tx
+                            .send(BridgeEvent::Video(video.key, video.access_unit))
+                            .unwrap();
                         pending_video = false;
                     }
                     Some(proto::wire::envelope::Message::Configure(request)) => {
                         requests += 1;
-                        let ack = proto::wire::Acknowledgement { status: if requests == 3 { 1 } else { 0 } };
+                        let ack = proto::wire::Acknowledgement {
+                            status: if requests == 3 { 1 } else { 0 },
+                        };
                         bridge_tx.send(BridgeEvent::Request(request)).unwrap();
                         let response = proto::wire::Envelope {
-                            id: packet.id, sender: None, recipient: None,
+                            id: packet.id,
+                            sender: None,
+                            recipient: None,
                             message: Some(proto::wire::envelope::Message::ConfigureAck(ack)),
                         };
-                        socket.write_all(&proto::encode_frame(&response, proto::EP_MAX_PAYLOAD as usize).unwrap()).unwrap();
+                        socket
+                            .write_all(
+                                &proto::encode_frame(&response, proto::EP_MAX_PAYLOAD as usize)
+                                    .unwrap(),
+                            )
+                            .unwrap();
                         pending_video = true;
                     }
                     Some(proto::wire::envelope::Message::PaneAlpha(request)) => {
                         bridge_tx.send(BridgeEvent::Opacity(request.alpha)).unwrap();
                         let response = proto::wire::Envelope {
-                            id: packet.id, sender: None, recipient: None,
+                            id: packet.id,
+                            sender: None,
+                            recipient: None,
                             message: Some(proto::wire::envelope::Message::PaneAlphaAck(
-                                proto::wire::Acknowledgement { status: if request.alpha == 0 { 2 } else { 0 } },
+                                proto::wire::Acknowledgement {
+                                    status: if request.alpha == 0 { 2 } else { 0 },
+                                },
                             )),
                         };
-                        socket.write_all(&proto::encode_frame(&response, proto::EP_MAX_PAYLOAD as usize).unwrap()).unwrap();
+                        socket
+                            .write_all(
+                                &proto::encode_frame(&response, proto::EP_MAX_PAYLOAD as usize)
+                                    .unwrap(),
+                            )
+                            .unwrap();
                     }
                     _ => {}
                 }
             }
         });
         let args = crate::cli::Args {
-            source: "test".into(), no_connect: true, pane: Some("64x64+0+0".into()),
-            encoder: "software".into(), codec: "h264".into(), fps: 30,
+            source: "test".into(),
+            no_connect: true,
+            pane: Some("64x64+0+0".into()),
+            encoder: "software".into(),
+            codec: "h264".into(),
+            fps: 30,
             ..crate::cli::Args::default()
         };
         let log: LogFn = Arc::new(|_| {});
         let mut cfg = crate::cli::prepare(&args, &log).unwrap().unwrap().cfg;
         cfg.link = Some(LinkOptions {
-            addr: addr.to_string(), transport: eyepiece_link::LinkTransport::Tcp,
-            connect_timeout: Duration::from_secs(2), opentrack: None, print_pose: false, head_tracking: false,
+            addr: addr.to_string(),
+            transport: eyepiece_link::LinkTransport::Tcp,
+            connect_timeout: Duration::from_secs(2),
+            opentrack: None,
+            print_pose: false,
+            head_tracking: false,
+            head_view: false,
         });
         let ctl = Arc::new(Control::default());
         let worker_ctl = ctl.clone();
@@ -1108,57 +1738,133 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let mut events = Events::new(log, Arc::new(|_| {}));
             events.au = Some(Arc::new(move |_, key, packed, reset| {
-                if reset && key { let _ = preview_tx.send(packed); }
+                if reset && key {
+                    let _ = preview_tx.send(packed);
+                }
             }));
             run(cfg, worker_ctl, events)
         });
-        let BridgeEvent::Request(initial) = bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("missing configure") };
+        let BridgeEvent::Request(initial) =
+            bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        else {
+            panic!("missing configure")
+        };
         assert_eq!((initial.codec, initial.layout), (0, 0));
         assert_eq!(initial.pane.map(|p| (p.width, p.height)), Some((64, 64)));
         // a fully opaque pane is the connection's start state: no PaneAlpha is sent for it
-        assert!(matches!(bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap(), BridgeEvent::Video(true, _)));
+        assert!(matches!(
+            bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            BridgeEvent::Video(true, _)
+        ));
         for (opacity, alpha, accepted) in [(50, 128, true), (0, 0, false), (100, 255, true)] {
             let (done_tx, done_rx) = mpsc::channel();
             ctl.gui_updates.lock().unwrap().push_back(GuiUpdate {
-                opacity, pane: true,
-                complete: Box::new(move |result| { done_tx.send(result).unwrap(); }),
+                opacity,
+                pane: true,
+                complete: Box::new(move |result| {
+                    done_tx.send(result).unwrap();
+                }),
             });
             let event = bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             assert!(matches!(event, BridgeEvent::Opacity(value) if value == alpha));
-            assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)).unwrap().is_ok(), accepted);
+            assert_eq!(
+                done_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .is_ok(),
+                accepted
+            );
         }
         let (done_tx, done_rx) = mpsc::channel();
         let queue = |pane: PaneConfig| {
             let done = done_tx.clone();
-            ctl.capture_updates.lock().unwrap().push_back(CaptureUpdate {
-                source: None, alpha: None, pane: Some(pane),
-                complete: Box::new(move |result| { done.send(result).unwrap(); }),
-            });
+            ctl.capture_updates
+                .lock()
+                .unwrap()
+                .push_back(CaptureUpdate {
+                    source: None,
+                    alpha: None,
+                    pane: Some(pane),
+                    complete: Box::new(move |result| {
+                        done.send(result).unwrap();
+                    }),
+                });
         };
         let pane = |width, format| PaneConfig {
-            pane: proto::Pane { x: 10, y: 20, width, height: 32, format },
-            alpha: PackedAlpha::ColorKey { rgb: 0x00ff00, similarity: 0.1, blend: 0.0, source_alpha: false },
+            pane: proto::Pane {
+                x: 10,
+                y: 20,
+                width,
+                height: 32,
+                format,
+            },
+            alpha: PackedAlpha::ColorKey {
+                rgb: 0x00ff00,
+                similarity: 0.1,
+                blend: 0.0,
+                source_alpha: false,
+            },
         };
         queue(pane(32, proto::PaneFormat::Bgra));
-        let BridgeEvent::Request(first) = bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("missing request") };
+        let BridgeEvent::Request(first) = bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        else {
+            panic!("missing request")
+        };
         let first_pane = first.pane.unwrap();
-        assert_eq!((first_pane.x, first_pane.y, first_pane.width, first_pane.height), (10, 20, 32, 32));
-        done_rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
-        let BridgeEvent::Video(true, data) = bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("missing keyframe") };
+        assert_eq!(
+            (
+                first_pane.x,
+                first_pane.y,
+                first_pane.width,
+                first_pane.height
+            ),
+            (10, 20, 32, 32)
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        let BridgeEvent::Video(true, data) =
+            bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        else {
+            panic!("missing keyframe")
+        };
         assert_eq!(decoded_size(&data), (64, 32));
         assert!(preview_rx.recv_timeout(Duration::from_secs(10)).unwrap());
 
         queue(pane(48, proto::PaneFormat::OpaqueBgra));
-        assert!(matches!(bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap(), BridgeEvent::Request(_)));
-        assert!(done_rx.recv_timeout(Duration::from_secs(10)).unwrap().is_err());
-        assert!(matches!(bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap(), BridgeEvent::Video(_, _)));
+        assert!(matches!(
+            bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            BridgeEvent::Request(_)
+        ));
+        assert!(done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .is_err());
+        assert!(matches!(
+            bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            BridgeEvent::Video(_, _)
+        ));
 
         queue(pane(48, proto::PaneFormat::OpaqueBgra));
-        let BridgeEvent::Request(last) = bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("missing request") };
+        let BridgeEvent::Request(last) = bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        else {
+            panic!("missing request")
+        };
         let last_pane = last.pane.unwrap();
-        assert_eq!((last_pane.width, last_pane.height, last_pane.format), (48, 32, 2));
-        done_rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
-        let BridgeEvent::Video(true, data) = bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("missing keyframe") };
+        assert_eq!(
+            (last_pane.width, last_pane.height, last_pane.format),
+            (48, 32, 2)
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        let BridgeEvent::Video(true, data) =
+            bridge_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        else {
+            panic!("missing keyframe")
+        };
         assert_eq!(decoded_size(&data), (48, 32));
         assert!(!preview_rx.recv_timeout(Duration::from_secs(10)).unwrap());
         ctl.stop.store(true, Ordering::Relaxed);
@@ -1186,12 +1892,15 @@ mod tests {
         let worker_frames = frames.clone();
         let worker = std::thread::spawn(move || {
             let mut events = Events::new(log, Arc::new(|_| {}));
-            events.au = Some(Arc::new(move |_, _, _, _| { worker_frames.fetch_add(1, Ordering::Relaxed); }));
+            events.au = Some(Arc::new(move |_, _, _, _| {
+                worker_frames.fetch_add(1, Ordering::Relaxed);
+            }));
             run(cfg, worker_ctl, events)
         });
         let wait_for_frame = |previous| {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while frames.load(Ordering::Relaxed) <= previous && std::time::Instant::now() < deadline {
+            while frames.load(Ordering::Relaxed) <= previous && std::time::Instant::now() < deadline
+            {
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(frames.load(Ordering::Relaxed) > previous);
@@ -1199,22 +1908,39 @@ mod tests {
         wait_for_frame(0);
         let (tx, rx) = std::sync::mpsc::channel();
         let done = tx.clone();
-        ctl.capture_updates.lock().unwrap().push_back(CaptureUpdate {
-            source: Some(SourceKind::File { path: "/nonexistent/eyepiece-test-video".into() }),
-            alpha: None,
-            pane: None,
-            complete: Box::new(move |r| { done.send(r).unwrap(); }),
-        });
+        ctl.capture_updates
+            .lock()
+            .unwrap()
+            .push_back(CaptureUpdate {
+                source: Some(SourceKind::File {
+                    path: "/nonexistent/eyepiece-test-video".into(),
+                }),
+                alpha: None,
+                pane: None,
+                complete: Box::new(move |r| {
+                    done.send(r).unwrap();
+                }),
+            });
         assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap().is_err());
         wait_for_frame(frames.load(Ordering::Relaxed));
-        ctl.capture_updates.lock().unwrap().push_back(CaptureUpdate {
-            source: Some(SourceKind::Test { lavfi: Some("color=red:size=64x64:rate=30".into()) }),
-            alpha: Some(PackedAlpha::ColorKey {
-                rgb: 0xff0000, similarity: 0.1, blend: 0.0, source_alpha: false,
-            }),
-            pane: None,
-            complete: Box::new(move |r| { tx.send(r).unwrap(); }),
-        });
+        ctl.capture_updates
+            .lock()
+            .unwrap()
+            .push_back(CaptureUpdate {
+                source: Some(SourceKind::Test {
+                    lavfi: Some("color=red:size=64x64:rate=30".into()),
+                }),
+                alpha: Some(PackedAlpha::ColorKey {
+                    rgb: 0xff0000,
+                    similarity: 0.1,
+                    blend: 0.0,
+                    source_alpha: false,
+                }),
+                pane: None,
+                complete: Box::new(move |r| {
+                    tx.send(r).unwrap();
+                }),
+            });
         let result = rx.recv_timeout(Duration::from_secs(10));
         if result.as_ref().is_ok_and(Result::is_ok) {
             wait_for_frame(frames.load(Ordering::Relaxed));
@@ -1237,14 +1963,26 @@ mod tests {
         };
         window.push(0.25, burst);
         for _ in 0..3 {
-            let (combined, elapsed) = window.push(0.25, Interval { dropped: 7, ..Default::default() });
+            let (combined, elapsed) = window.push(
+                0.25,
+                Interval {
+                    dropped: 7,
+                    ..Default::default()
+                },
+            );
             let snapshot = Snapshot::from_interval(&combined, elapsed, None, None);
             assert_eq!(snapshot.shown_fps, 20.0 / elapsed);
             assert_eq!(snapshot.dec_p50_ms, 3.0);
             assert_eq!(snapshot.q_max, 4);
             assert_eq!(snapshot.dropped, 7);
         }
-        let (combined, elapsed) = window.push(0.25, Interval { dropped: 7, ..Default::default() });
+        let (combined, elapsed) = window.push(
+            0.25,
+            Interval {
+                dropped: 7,
+                ..Default::default()
+            },
+        );
         let snapshot = Snapshot::from_interval(&combined, elapsed, None, None);
         assert_eq!(snapshot.shown_fps, 0.0);
         assert!(snapshot.dec_p50_ms.is_nan());

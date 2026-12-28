@@ -62,7 +62,8 @@ the pointer position and shape Desktop Duplication reports (monochrome, colour a
 `on` always, `off` never. `cargo run -p eyepiece-capture --example dxgi-cursor -- auto 5 [output]` shows
 which case a machine is in.
 
-Stdin (both modes): `r` recenter, `i` force an IDR, `q` quit (each + Enter). Ctrl-C quits cleanly
+Stdin (both modes): `r` recenter head pose, `v` recenter the local viewport (when head view is
+enabled), `i` force an IDR, `q` quit (each + Enter). Ctrl-C quits cleanly
 (twice: hard). `--dump out.h264` also writes the exact Annex-B stream; `--no-connect
 --duration 10` encodes without a bridge (command-line mode). See `eyepiece-pc --help` for all
 options (`--fps` default 100 = goggles panel, `--bitrate` default 20M, `--sync

@@ -6,13 +6,13 @@ use eyepiece_link::stats::Snapshot;
 #[cfg(test)]
 use prost::Message;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value as Json, json};
+use serde_json::{json, Value as Json};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -22,7 +22,7 @@ use eyepiece_link::proto::wire;
 mod preview;
 mod web;
 
-use wire::{Property, Value, value};
+use wire::{value, Property, Value};
 
 struct Request {
     id: String,
@@ -44,6 +44,7 @@ mod request {
         SetCommandLine(wire::SetCommandLine),
         ListKmsOutputs(wire::ListKmsOutputs),
         SetGogglesSetting(wire::SetGogglesSetting),
+        RecenterViewport(wire::Recenter),
     }
 }
 
@@ -88,9 +89,13 @@ fn decode_request(data: &[u8]) -> Result<Request, String> {
         Message::SetCommandLine(value) => request::Command::SetCommandLine(value),
         Message::ListKmsOutputs(value) => request::Command::ListKmsOutputs(value),
         Message::SetGogglesSetting(value) => request::Command::SetGogglesSetting(value),
+        Message::RecenterViewport(value) => request::Command::RecenterViewport(value),
         _ => return Err("unexpected RPC request message".into()),
     };
-    Ok(Request { id: envelope.id.unwrap_or_default(), command: Some(command) })
+    Ok(Request {
+        id: envelope.id.unwrap_or_default(),
+        command: Some(command),
+    })
 }
 
 fn response_envelope(response: Response) -> Result<wire::Envelope, String> {
@@ -128,8 +133,14 @@ fn request_envelope(request: Request) -> wire::Envelope {
         request::Command::SetCommandLine(value) => Message::SetCommandLine(value),
         request::Command::ListKmsOutputs(value) => Message::ListKmsOutputs(value),
         request::Command::SetGogglesSetting(value) => Message::SetGogglesSetting(value),
+        request::Command::RecenterViewport(value) => Message::RecenterViewport(value),
     });
-    wire::Envelope { id: Some(request.id), sender: None, recipient: None, message }
+    wire::Envelope {
+        id: Some(request.id),
+        sender: None,
+        recipient: None,
+        message,
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -197,6 +208,27 @@ impl Drop for Session {
             }
         }
     }
+}
+
+fn recenter_goggles(session: Option<&Session>) -> Result<(), String> {
+    session
+        .ok_or("session is not running")?
+        .control
+        .recenter
+        .store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+fn recenter_viewport(session: Option<&Session>) -> Result<(), String> {
+    let session = session.ok_or("session is not running")?;
+    if !session.args.head_view {
+        return Err("viewport recenter requires an active head_view X11 session".into());
+    }
+    session
+        .control
+        .recenter_viewport
+        .store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 fn schema() -> Result<Schema, String> {
@@ -309,12 +341,13 @@ fn setting_visible(
 
     match name {
         "no_connect" => true,
+        "head_view" => cfg!(all(target_os = "linux", feature = "x11")),
         "bridge_args" => !args.no_connect && !args.no_launch && args.host.is_none(),
         "serial" | "no_launch" => !args.no_connect && args.host.is_none(),
         "host" | "reconnect" | "stop_bridge" => !args.no_connect,
-        "source" | "fps" | "cursor" | "sync" | "output" | "kms_device" | "kms_plane"
-        | "kms_simulate" | "display" | "region" | "input" | "lavfi" | "restore_token"
-        | "display_id" | "dxgi" | "dxgi_cursor" => {
+        "source" | "fps" | "cursor" | "sync" | "output" | "kms_device"
+        | "kms_plane" | "kms_simulate" | "display" | "region" | "input" | "lavfi"
+        | "restore_token" | "display_id" | "dxgi" | "dxgi_cursor" => {
             if !video {
                 return false;
             }
@@ -514,6 +547,7 @@ fn validate_args(args: &Args, schema: &Schema) -> Result<(), String> {
     for setting in &schema.settings {
         validate_value(setting, &values[&setting.name])?;
     }
+    cli::validate_head_view(args)?;
     cli::pane_config(args)?;
     command_line(args, schema)?;
     Ok(())
@@ -806,7 +840,8 @@ fn spawn_session(
                         let mut last = None;
                         while link.alive() && !ctl.stop.load(Ordering::Relaxed) {
                             let pose = *link.shared.last_pose.lock().unwrap();
-                            if let Some(p) = pose {
+                            if let Some(snapshot) = pose {
+                                let p = snapshot.pose;
                                 if last != Some(p.t_dev_us) {
                                     last = Some(p.t_dev_us);
                                     let _ = output.try_send(Response {
@@ -861,7 +896,8 @@ fn queue_capture_update(session: &mut Session, desired: &Args, input: &mpsc::Sen
             || (desired.source == "test" && session.live_target.lavfi != desired.lavfi));
     let running_pane = cli::pane_config(&session.live_target).ok().flatten();
     let desired_pane = cli::pane_config(desired).ok().flatten();
-    let update_pane = matches!((running_pane, desired_pane), (Some(a), Some(b)) if a.pane != b.pane);
+    let update_pane =
+        matches!((running_pane, desired_pane), (Some(a), Some(b)) if a.pane != b.pane);
     let update_alpha = matches!((running_pane, desired_pane), (Some(a), Some(b))
         if (a.pane == b.pane && a.pane.format == eyepiece_link::proto::PaneFormat::Bgra) || update_pane)
         && (session.live_target.alpha != desired.alpha
@@ -889,12 +925,22 @@ fn queue_capture_update(session: &mut Session, desired: &Args, input: &mpsc::Sen
     } else {
         None
     };
-    let alpha = if update_alpha { desired_pane.map(|p| p.alpha) } else { None };
+    let alpha = if update_alpha {
+        desired_pane.map(|p| p.alpha)
+    } else {
+        None
+    };
     let pane = if update_pane { desired_pane } else { None };
     let args = desired.clone();
     let id = session.id;
     let input = input.clone();
-    copy_capture_fields(&mut session.live_target, desired, update_source, update_alpha, update_pane);
+    copy_capture_fields(
+        &mut session.live_target,
+        desired,
+        update_source,
+        update_alpha,
+        update_pane,
+    );
     session.control.queue_capture_update(CaptureUpdate {
         source,
         alpha,
@@ -914,22 +960,44 @@ fn queue_capture_update(session: &mut Session, desired: &Args, input: &mpsc::Sen
 
 fn queue_gui_update(session: &mut Session, desired: &Args, input: &mpsc::Sender<Input>) {
     for pane in [false, true] {
-        let target = if pane { &mut session.live_target.pane_opacity } else { &mut session.live_target.gui_opacity };
-        let opacity = if pane { desired.pane_opacity } else { desired.gui_opacity };
-        if *target == opacity { continue; }
+        let target = if pane {
+            &mut session.live_target.pane_opacity
+        } else {
+            &mut session.live_target.gui_opacity
+        };
+        let opacity = if pane {
+            desired.pane_opacity
+        } else {
+            desired.gui_opacity
+        };
+        if *target == opacity {
+            continue;
+        }
         *target = opacity;
         let id = session.id;
         let input = input.clone();
-        session.control.gui_updates.lock().unwrap().push_back(GuiUpdate {
-            opacity, pane,
-            complete: Box::new(move |result| {
-                let _ = input.send(Input::GuiApplied(id, opacity, pane, result));
-            }),
-        });
+        session
+            .control
+            .gui_updates
+            .lock()
+            .unwrap()
+            .push_back(GuiUpdate {
+                opacity,
+                pane,
+                complete: Box::new(move |result| {
+                    let _ = input.send(Input::GuiApplied(id, opacity, pane, result));
+                }),
+            });
     }
 }
 
-fn copy_capture_fields(target: &mut Args, source: &Args, update_source: bool, update_alpha: bool, update_pane: bool) {
+fn copy_capture_fields(
+    target: &mut Args,
+    source: &Args,
+    update_source: bool,
+    update_alpha: bool,
+    update_pane: bool,
+) {
     if update_source {
         target.source = source.source.clone();
         target.input = source.input.clone();
@@ -1067,8 +1135,19 @@ struct Startup {
 }
 
 /// Serve the web UI on loopback until Ctrl-C, Quit (tray), `q` (stdin) or a worker failure.
-pub fn run_web(args: Args, overrides: std::collections::HashSet<String>, options: WebOptions) -> Result<(), WebError> {
-    web::run(Startup { args, overrides, start: options.start }, options)
+pub fn run_web(
+    args: Args,
+    overrides: std::collections::HashSet<String>,
+    options: WebOptions,
+) -> Result<(), WebError> {
+    web::run(
+        Startup {
+            args,
+            overrides,
+            start: options.start,
+        },
+        options,
+    )
 }
 
 /// Where the web UI keeps its settings (the platform's config directory).
@@ -1163,43 +1242,84 @@ fn run_worker(
                     match result {
                         Ok(()) => copy_capture_fields(&mut s.args, &args, source, alpha, pane),
                         Err(e) => {
-                            if source && s.live_target.source == args.source
+                            if source
+                                && s.live_target.source == args.source
                                 && s.live_target.input == args.input
                                 && s.live_target.lavfi == args.lavfi
                             {
-                                copy_capture_fields(&mut s.live_target, &s.args, true, false, false);
+                                copy_capture_fields(
+                                    &mut s.live_target,
+                                    &s.args,
+                                    true,
+                                    false,
+                                    false,
+                                );
                             }
-                            if alpha && s.live_target.alpha == args.alpha
+                            if alpha
+                                && s.live_target.alpha == args.alpha
                                 && s.live_target.color_key == args.color_key
                                 && s.live_target.key_similarity == args.key_similarity
                                 && s.live_target.key_blend == args.key_blend
                             {
-                                copy_capture_fields(&mut s.live_target, &s.args, false, true, false);
+                                copy_capture_fields(
+                                    &mut s.live_target,
+                                    &s.args,
+                                    false,
+                                    true,
+                                    false,
+                                );
                             }
                             if pane && s.live_target.pane == args.pane {
-                                copy_capture_fields(&mut s.live_target, &s.args, false, false, true);
+                                copy_capture_fields(
+                                    &mut s.live_target,
+                                    &s.args,
+                                    false,
+                                    false,
+                                    true,
+                                );
                             }
-                            emit(&output_tx, "", response::Event::Error(wire::Error {
-                                message: format!("live capture update failed: {e}"),
-                            }))?;
+                            emit(
+                                &output_tx,
+                                "",
+                                response::Event::Error(wire::Error {
+                                    message: format!("live capture update failed: {e}"),
+                                }),
+                            )?;
                         }
                     }
                 }
             }
             Input::GuiApplied(id, opacity, pane, result) => {
                 if let Some(s) = session.as_mut().filter(|s| s.id == id) {
-                    let applied = if pane { &mut s.args.pane_opacity } else { &mut s.args.gui_opacity };
-                    let target = if pane { &mut s.live_target.pane_opacity } else { &mut s.live_target.gui_opacity };
+                    let applied = if pane {
+                        &mut s.args.pane_opacity
+                    } else {
+                        &mut s.args.gui_opacity
+                    };
+                    let target = if pane {
+                        &mut s.live_target.pane_opacity
+                    } else {
+                        &mut s.live_target.gui_opacity
+                    };
                     match result {
                         Ok(()) => *applied = opacity,
                         Err(e) => {
-                            if !pane { *applied = 100; }
+                            if !pane {
+                                *applied = 100;
+                            }
                             if *target == opacity {
                                 *target = *applied;
                             }
-                            emit(&output_tx, "", response::Event::Error(wire::Error {
-                                message: format!("live {} opacity update failed: {e}", if pane { "pane" } else { "GUI" }),
-                            }))?;
+                            emit(
+                                &output_tx,
+                                "",
+                                response::Event::Error(wire::Error {
+                                    message: format!(
+                                        "live {} opacity update failed: {e}",
+                                        if pane { "pane" } else { "GUI" }
+                                    ),
+                                }),
+                            )?;
                         }
                     }
                 }
@@ -1334,12 +1454,10 @@ fn run_worker(
                                 .store(true, Ordering::Relaxed);
                         }
                         request::Command::Recenter(_) => {
-                            session
-                                .as_ref()
-                                .ok_or("session is not running")?
-                                .control
-                                .recenter
-                                .store(true, Ordering::Relaxed);
+                            recenter_goggles(session.as_ref())?;
+                        }
+                        request::Command::RecenterViewport(_) => {
+                            recenter_viewport(session.as_ref())?;
                         }
                         request::Command::ForceIdr(_) => {
                             session
@@ -1414,11 +1532,18 @@ mod tests {
         let args = Args::default();
         let control = Arc::new(Control::default());
         let mut session = Session {
-            id: 1, args: args.clone(), live_target: args.clone(),
-            control: control.clone(), thread: None,
+            id: 1,
+            args: args.clone(),
+            live_target: args.clone(),
+            control: control.clone(),
+            thread: None,
         };
         let (tx, rx) = mpsc::channel();
-        let desired = Args { gui_opacity: 25, pane_opacity: 50, ..args };
+        let desired = Args {
+            gui_opacity: 25,
+            pane_opacity: 50,
+            ..args
+        };
         queue_gui_update(&mut session, &desired, &tx);
         queue_gui_update(&mut session, &desired, &tx);
         assert_eq!(session.args.gui_opacity, 0);
@@ -1426,15 +1551,25 @@ mod tests {
         let update = control.gui_updates.lock().unwrap().pop_front().unwrap();
         assert_eq!((update.opacity, update.pane), (25, false));
         (update.complete)(Err("unsupported".into()));
-        assert!(matches!(rx.recv().unwrap(), Input::GuiApplied(1, 25, false, Err(_))));
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Input::GuiApplied(1, 25, false, Err(_))
+        ));
         let update = control.gui_updates.lock().unwrap().pop_front().unwrap();
         assert_eq!((update.opacity, update.pane), (50, true));
         assert!(control.gui_updates.lock().unwrap().is_empty());
         (update.complete)(Ok(()));
-        assert!(matches!(rx.recv().unwrap(), Input::GuiApplied(1, 50, true, Ok(()))));
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Input::GuiApplied(1, 50, true, Ok(()))
+        ));
         let schema = schema().unwrap();
         for name in ["gui_opacity", "pane_opacity"] {
-            let setting = schema.settings.iter().find(|setting| setting.name == name).unwrap();
+            let setting = schema
+                .settings
+                .iter()
+                .find(|setting| setting.name == name)
+                .unwrap();
             assert!(validate_value(setting, &serde_json::json!(0)).is_ok());
             assert!(validate_value(setting, &serde_json::json!(100)).is_ok());
             assert!(validate_value(setting, &serde_json::json!(101)).is_err());
@@ -1453,8 +1588,11 @@ mod tests {
         };
         let control = Arc::new(Control::default());
         let mut session = Session {
-            id: 1, args: args.clone(), live_target: args.clone(),
-            control: control.clone(), thread: None,
+            id: 1,
+            args: args.clone(),
+            live_target: args.clone(),
+            control: control.clone(),
+            thread: None,
         };
         let (tx, rx) = mpsc::channel();
         let mut desired = args.clone();
@@ -1466,10 +1604,18 @@ mod tests {
         assert!(update.source.is_some() && update.alpha.is_some());
         assert!(control.capture_updates.lock().unwrap().is_empty());
         (update.complete)(Ok(()));
-        assert!(matches!(rx.recv().unwrap(), Input::CaptureApplied(1, _, true, true, false, Ok(()))));
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Input::CaptureApplied(1, _, true, true, false, Ok(()))
+        ));
 
         queue_capture_update(&mut session, &args, &tx);
-        assert!(control.capture_updates.lock().unwrap().pop_front().is_some());
+        assert!(control
+            .capture_updates
+            .lock()
+            .unwrap()
+            .pop_front()
+            .is_some());
         let mut resized = args.clone();
         resized.pane = Some("320x240+0+0".into());
         resized.key_blend = 0.5;
@@ -1481,7 +1627,10 @@ mod tests {
 
     #[test]
     fn disabling_transparency_queues_reconfiguration() {
-        let running = Args { alpha: "source".into(), ..Args::default() };
+        let running = Args {
+            alpha: "source".into(),
+            ..Args::default()
+        };
         let mut session = Session {
             id: 1,
             args: running.clone(),
@@ -1493,17 +1642,36 @@ mod tests {
         let (input, _receiver) = mpsc::channel();
         queue_capture_update(&mut session, &desired, &input);
 
-        let update = session.control.capture_updates.lock().unwrap().pop_front().unwrap();
-        assert_eq!(update.pane.unwrap().pane.format, eyepiece_link::proto::PaneFormat::OpaqueBgra);
+        let update = session
+            .control
+            .capture_updates
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap();
+        assert_eq!(
+            update.pane.unwrap().pane.format,
+            eyepiece_link::proto::PaneFormat::OpaqueBgra
+        );
         assert_eq!(session.args.alpha, "source");
         assert_eq!(session.live_target.alpha, "opaque");
     }
 
     #[test]
     fn pending_pane_updates_coalesce_to_latest_settings() {
-        let args = Args { source: "test".into(), pane: Some("640x480+0+0".into()), ..Args::default() };
+        let args = Args {
+            source: "test".into(),
+            pane: Some("640x480+0+0".into()),
+            ..Args::default()
+        };
         let control = Arc::new(Control::default());
-        let mut session = Session { id: 1, args: args.clone(), live_target: args.clone(), control: control.clone(), thread: None };
+        let mut session = Session {
+            id: 1,
+            args: args.clone(),
+            live_target: args.clone(),
+            control: control.clone(),
+            thread: None,
+        };
         let (tx, rx) = mpsc::channel();
         let mut desired = args;
         desired.pane = Some("320x240+10+20".into());
@@ -1517,12 +1685,23 @@ mod tests {
         let update = control.capture_updates.lock().unwrap().pop_front().unwrap();
         let pane = update.pane.unwrap();
         assert_eq!((pane.pane.x, pane.pane.y), (30, 40));
-        assert!(matches!(pane.alpha, eyepiece_av::PackedAlpha::ColorKey { blend, .. } if blend == 0.75));
+        assert!(
+            matches!(pane.alpha, eyepiece_av::PackedAlpha::ColorKey { blend, .. } if blend == 0.75)
+        );
         assert!(control.capture_updates.lock().unwrap().is_empty());
         (update.complete)(Ok(()));
-        assert!(matches!(rx.recv().unwrap(), Input::CaptureApplied(1, _, false, true, true, Ok(()))));
-        assert!(matches!(rx.recv().unwrap(), Input::CaptureApplied(1, _, false, true, true, Ok(()))));
-        assert!(matches!(rx.recv().unwrap(), Input::CaptureApplied(1, _, false, true, false, Ok(()))));
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Input::CaptureApplied(1, _, false, true, true, Ok(()))
+        ));
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Input::CaptureApplied(1, _, false, true, true, Ok(()))
+        ));
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Input::CaptureApplied(1, _, false, true, false, Ok(()))
+        ));
     }
 
     #[test]
@@ -1609,15 +1788,30 @@ mod tests {
         validate_args(&args, &schema).unwrap();
         assert!(args.cursor);
         assert!(args.head_tracking);
+        assert!(!args.head_view);
+        assert!(validate_args(
+            &Args {
+                head_view: true,
+                ..args.clone()
+            },
+            &schema
+        )
+        .is_err());
+        if cfg!(all(target_os = "linux", feature = "x11")) {
+            let x11_args = Args {
+                head_view: true,
+                source: "x11".into(),
+                ..args.clone()
+            };
+            validate_args(&x11_args, &schema).unwrap();
+        }
         assert_eq!(args.stats_interval, 0.1);
         let exposed_schema = serde_json::to_value(&schema).unwrap();
         assert_eq!(exposed_schema["version"], 1);
         assert_eq!(exposed_schema["settings"][0]["group"], "Transport");
-        assert!(
-            exposed_schema["settings"][12]
-                .get("platform_defaults")
-                .is_none()
-        );
+        assert!(exposed_schema["settings"][12]
+            .get("platform_defaults")
+            .is_none());
         let expected = serde_json::to_value(Args::default()).unwrap();
         for setting in &schema.settings {
             assert!(
@@ -1636,6 +1830,17 @@ mod tests {
             validate_value(setting, &setting.default)
                 .unwrap_or_else(|e| panic!("invalid default: {e}"));
         }
+        let head_view = schema
+            .settings
+            .iter()
+            .find(|setting| setting.name == "head_view")
+            .unwrap();
+        assert_eq!(head_view.default, Json::Bool(false));
+        assert_eq!(head_view.visible, None);
+        assert_eq!(
+            setting_visible("head_view", &args, &[], None),
+            cfg!(all(target_os = "linux", feature = "x11"))
+        );
         let names: std::collections::HashSet<_> =
             schema.settings.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
@@ -1696,15 +1901,13 @@ mod tests {
         saved.args.codec = "hevc".into();
         let args = Args::try_parse_from(["eyepiece-pc", "--source", "test", "--web"]).unwrap();
 
-        assert!(
-            apply_cli_overrides(
-                &mut saved,
-                args,
-                std::collections::HashSet::from(["source".into(), "web".into()]),
-                &schema,
-            )
-            .unwrap()
-        );
+        assert!(apply_cli_overrides(
+            &mut saved,
+            args,
+            std::collections::HashSet::from(["source".into(), "web".into()]),
+            &schema,
+        )
+        .unwrap());
         assert_eq!(saved.args.source, "test");
         assert_eq!(saved.args.codec, "hevc");
         assert!(!saved.args.web);
@@ -1721,15 +1924,13 @@ mod tests {
             list: true,
             ..Args::default()
         };
-        assert!(
-            apply_cli_overrides(
-                &mut saved,
-                args,
-                std::collections::HashSet::from(["list".into()]),
-                &schema,
-            )
-            .is_err()
-        );
+        assert!(apply_cli_overrides(
+            &mut saved,
+            args,
+            std::collections::HashSet::from(["list".into()]),
+            &schema,
+        )
+        .is_err());
     }
 
     #[test]
@@ -1743,15 +1944,13 @@ mod tests {
             ffmpeg_log: "debug".into(),
             ..Args::default()
         };
-        assert!(
-            apply_cli_overrides(
-                &mut saved,
-                args,
-                std::collections::HashSet::from(["ffmpeg_log".into()]),
-                &schema,
-            )
-            .unwrap()
-        );
+        assert!(apply_cli_overrides(
+            &mut saved,
+            args,
+            std::collections::HashSet::from(["ffmpeg_log".into()]),
+            &schema,
+        )
+        .unwrap());
         assert_eq!(saved.args.ffmpeg_log, "debug");
     }
 
@@ -1827,7 +2026,9 @@ mod tests {
     fn frame_roundtrip_and_limits() {
         let response = Response {
             id: "x".into(),
-            event: Some(response::Event::Error(wire::Error { message: "test".into() })),
+            event: Some(response::Event::Error(wire::Error {
+                message: "test".into(),
+            })),
         };
         let mut bytes = vec![];
         write_response(&mut bytes, response.clone()).unwrap();
@@ -1835,10 +2036,20 @@ mod tests {
             u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize,
             bytes.len() - 4
         );
-        assert_eq!(wire::Envelope::decode(&bytes[4..]).unwrap().id.as_deref(), Some("x"));
+        assert_eq!(
+            wire::Envelope::decode(&bytes[4..]).unwrap().id.as_deref(),
+            Some("x")
+        );
         assert!(read_request(&mut &b"\xff\xff\xff\xff"[..]).is_err());
         assert!(read_request(&mut &b"\0\0\0\x02\x08"[..]).is_err());
-        assert!(decode_request(&wire::Envelope { id: Some("x".into()), ..Default::default() }.encode_to_vec()).is_err());
+        assert!(decode_request(
+            &wire::Envelope {
+                id: Some("x".into()),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        )
+        .is_err());
         assert!(decode_request(&response_envelope(response).unwrap().encode_to_vec()).is_err());
         let request = Request {
             id: "abc".into(),
@@ -1861,8 +2072,54 @@ mod tests {
                 self.1.read(buf)
             }
         }
-        assert_eq!(read_request(&mut InterruptedOnce(false, &frame)).unwrap().unwrap().id, "abc");
+        assert_eq!(
+            read_request(&mut InterruptedOnce(false, &frame))
+                .unwrap()
+                .unwrap()
+                .id,
+            "abc"
+        );
         assert!(read_request(&mut &[][..]).unwrap().is_none());
+    }
+
+    #[test]
+    fn local_viewport_recenter_is_a_distinct_rpc_action() {
+        let local = Request {
+            id: "local".into(),
+            command: Some(request::Command::RecenterViewport(wire::Recenter {})),
+        };
+        let decoded = decode_request(&request_envelope(local).encode_to_vec()).unwrap();
+        assert!(matches!(
+            decoded.command,
+            Some(request::Command::RecenterViewport(_))
+        ));
+
+        let control = Arc::new(Control::default());
+        let session = Session {
+            id: 1,
+            args: Args {
+                head_view: true,
+                ..Args::default()
+            },
+            live_target: Args::default(),
+            control: control.clone(),
+            thread: None,
+        };
+        recenter_goggles(Some(&session)).unwrap();
+        assert!(control.recenter.load(Ordering::Relaxed));
+        assert!(!control.recenter_viewport.load(Ordering::Relaxed));
+        recenter_viewport(Some(&session)).unwrap();
+        assert!(control.recenter.load(Ordering::Relaxed));
+        assert!(control.recenter_viewport.load(Ordering::Relaxed));
+
+        let unavailable = Session {
+            id: 2,
+            args: Args::default(),
+            live_target: Args::default(),
+            control: Arc::new(Control::default()),
+            thread: None,
+        };
+        assert!(recenter_viewport(Some(&unavailable)).is_err());
     }
 
     #[test]

@@ -6,16 +6,15 @@ use crate::session::{self, Config, Control, Events, PaneConfig, SourceKind};
 use clap::{parser::ValueSource, ArgMatches, CommandFactory, FromArgMatches, Parser};
 use eyepiece_av::{Codec, EncoderConfig, PackedAlpha};
 use eyepiece_capture::SyncMode;
-use eyepiece_link::{LinkOptions, LinkTransport, LogFn};
 use eyepiece_link::proto::{Info, Pane, PaneFormat, EP_INFO_PANE_BGRA};
+use eyepiece_link::{LinkOptions, LinkTransport, LogFn};
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Parser, Debug, Clone)]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Parser, Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 #[command(
     name = "eyepiece-pc",
@@ -25,7 +24,7 @@ use std::time::Duration;
     after_help = "The web UI (http://127.0.0.1:4174/) runs alongside and owns the settings: options \
 given here are saved, and the next start uses them. --no-web streams with only the given options \
 and saves nothing.\n\n\
-Keys (stdin, each + Enter): r recenter, i keyframe, q quit.\n\n\
+Keys (stdin, each + Enter): r recenter head pose, v recenter viewport, i keyframe, q quit.\n\n\
 Examples:\n  \
 eyepiece-pc               # stream, web UI alongside\n  \
 eyepiece-pc --open-web    # ... and open it in the browser\n  \
@@ -85,7 +84,7 @@ pub struct Args {
     /// x11: display (default $DISPLAY)
     #[arg(long)]
     pub display: Option<String>,
-    /// x11: region WxH+X+Y (default: whole screen)
+    /// x11: region WxH+X+Y (default: whole root; with --head-view, size only and centered)
     #[arg(long)]
     pub region: Option<String>,
     /// file: media file (looped)
@@ -203,6 +202,9 @@ pub struct Args {
     /// IMU stream only runs while a PC asks for it. Implied by --no-video and --print-pose
     #[arg(long)]
     pub head_tracking: bool,
+    /// pan the Linux X11 capture viewport with head pose (independent of opentrack output)
+    #[arg(long)]
+    pub head_view: bool,
 
     // ---- outputs / diagnostics ----
     /// send pose to opentrack 'UDP over network' input ('' = off)
@@ -255,7 +257,15 @@ pub struct Args {
 
 /// Options that only make sense for one run (benchmarks, diagnostics): they select the
 /// command-line mode, so they never end up in the web UI's saved settings.
-const ONE_RUN_OPTIONS: &[&str] = &["list", "no_connect", "dump", "frames", "duration", "preview", "print_pose"];
+const ONE_RUN_OPTIONS: &[&str] = &[
+    "list",
+    "no_connect",
+    "dump",
+    "frames",
+    "duration",
+    "preview",
+    "print_pose",
+];
 
 /// Options about the frontend itself, never saved as settings.
 pub(crate) const FRONTEND_OPTIONS: &[&str] = &["web", "no_web", "open_web", "tray", "desktop"];
@@ -348,20 +358,29 @@ pub fn parse_pane_geometry(spec: &str) -> Result<Pane, String> {
     let (w, h) = parse_size(size)?;
     let parse_coord = |s: Option<&str>| -> Result<u16, String> {
         s.ok_or_else(|| format!("--pane {spec}: expected WIDTHxHEIGHT+X+Y"))?
-            .parse().map_err(|_| format!("--pane {spec}: invalid coordinate"))
+            .parse()
+            .map_err(|_| format!("--pane {spec}: invalid coordinate"))
     };
     let x = parse_coord(parts.next())?;
     let y = parse_coord(parts.next())?;
     if parts.next().is_some() || w > u16::MAX as u32 || h > u16::MAX as u32 {
         return Err(format!("--pane {spec}: expected WIDTHxHEIGHT+X+Y"));
     }
-    Ok(Pane { x, y, width: w as u16, height: h as u16, format: PaneFormat::Bgra })
+    Ok(Pane {
+        x,
+        y,
+        width: w as u16,
+        height: h as u16,
+        format: PaneFormat::Bgra,
+    })
 }
 
 /// Validate overlay options without starting a capture or deploying a bridge.
 pub fn pane_config(a: &Args) -> Result<Option<PaneConfig>, String> {
-    if !a.key_similarity.is_finite() || !(0.0..=1.0).contains(&a.key_similarity)
-        || !a.key_blend.is_finite() || !(0.0..=1.0).contains(&a.key_blend)
+    if !a.key_similarity.is_finite()
+        || !(0.0..=1.0).contains(&a.key_similarity)
+        || !a.key_blend.is_finite()
+        || !(0.0..=1.0).contains(&a.key_blend)
     {
         return Err("--key-similarity and --key-blend must be 0..1".into());
     }
@@ -377,10 +396,16 @@ pub fn pane_config(a: &Args) -> Result<Option<PaneConfig>, String> {
         }
         PackedAlpha::ColorKey {
             rgb: u32::from_str_radix(hex, 16).map_err(|_| "invalid --color-key")?,
-            similarity: a.key_similarity, blend: a.key_blend, source_alpha,
+            similarity: a.key_similarity,
+            blend: a.key_blend,
+            source_alpha,
         }
     } else {
-        if source_alpha { PackedAlpha::Source } else { PackedAlpha::Opaque }
+        if source_alpha {
+            PackedAlpha::Source
+        } else {
+            PackedAlpha::Opaque
+        }
     };
     let transparent = source_alpha || a.color_key.is_some();
     if a.pane.is_none() && !transparent && (a.no_video || a.no_connect) {
@@ -389,13 +414,31 @@ pub fn pane_config(a: &Args) -> Result<Option<PaneConfig>, String> {
     if a.stereo || a.no_video || (transparent && a.vf.is_some()) {
         return Err("GFX1 output requires mono video; transparency does not support --vf".into());
     }
-    let format = if transparent { PaneFormat::Bgra } else { PaneFormat::OpaqueBgra };
-    let pane = match &a.pane {
-        Some(spec) => Pane { format, ..parse_pane_geometry(spec)? },
-        None => Pane { x: 0, y: 0, width: session::PANEL_W as u16, height: session::PANEL_H as u16, format },
+    let format = if transparent {
+        PaneFormat::Bgra
+    } else {
+        PaneFormat::OpaqueBgra
     };
-    pane.payload(Info { fb_w: session::PANEL_W as u16, fb_h: session::PANEL_H as u16,
-                        flags: EP_INFO_PANE_BGRA | eyepiece_link::proto::EP_INFO_PANE_OPAQUE_BGRA, ..Info::default() }).map_err(str::to_string)?;
+    let pane = match &a.pane {
+        Some(spec) => Pane {
+            format,
+            ..parse_pane_geometry(spec)?
+        },
+        None => Pane {
+            x: 0,
+            y: 0,
+            width: session::PANEL_W as u16,
+            height: session::PANEL_H as u16,
+            format,
+        },
+    };
+    pane.payload(Info {
+        fb_w: session::PANEL_W as u16,
+        fb_h: session::PANEL_H as u16,
+        flags: EP_INFO_PANE_BGRA | eyepiece_link::proto::EP_INFO_PANE_OPAQUE_BGRA,
+        ..Info::default()
+    })
+    .map_err(str::to_string)?;
     pane.encoded_size().map_err(str::to_string)?;
     Ok(Some(PaneConfig { pane, alpha }))
 }
@@ -448,8 +491,31 @@ fn validate_numeric_options(a: &Args) -> Result<(), String> {
     if !a.stats_interval.is_finite() || !(0.1..=60.0).contains(&a.stats_interval) {
         return Err("--stats-interval must be 0.1..60".into());
     }
-    if a.duration.is_some_and(|duration| !duration.is_finite() || duration < 0.0) {
+    if a.duration
+        .is_some_and(|duration| !duration.is_finite() || duration < 0.0)
+    {
         return Err("--duration must be a finite non-negative number".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_head_view(a: &Args) -> Result<(), String> {
+    if !a.head_view {
+        return Ok(());
+    }
+    if a.no_video {
+        return Err("--head-view requires video capture".into());
+    }
+    if a.no_connect {
+        return Err(
+            "--head-view requires a bridge connection; it cannot be used with --no-connect".into(),
+        );
+    }
+    if a.source != "x11" {
+        return Err("--head-view is available only with --source x11 on Linux".into());
+    }
+    if !cfg!(all(target_os = "linux", feature = "x11")) {
+        return Err("--head-view requires a Linux build with the x11 feature".into());
     }
     Ok(())
 }
@@ -580,14 +646,19 @@ fn limit_privileges(a: &Args) -> Result<(), String> {
 /// The bridge's arguments for a PC session: `-1` (exit with this session: a bridge left
 /// running keeps the goggles black), then `--bridge-args`.
 pub fn launch_args(bridge_args: &str) -> Vec<String> {
-    std::iter::once("-1".to_string()).chain(bridge_args.split_whitespace().map(String::from)).collect()
+    std::iter::once("-1".to_string())
+        .chain(bridge_args.split_whitespace().map(String::from))
+        .collect()
 }
 
 /// USB unless `--host` names a TCP bridge (tests). USB starts the bridge through the control
 /// link first, unless `--no-launch`, and opens its stream on the same connection.
 fn pick_connection(a: &Args) -> Result<(String, LinkTransport), String> {
     if let Some(host) = &a.host {
-        if host.rsplit_once(':').is_none_or(|(h, p)| h.is_empty() || p.parse::<u16>().is_err()) {
+        if host
+            .rsplit_once(':')
+            .is_none_or(|(h, p)| h.is_empty() || p.parse::<u16>().is_err())
+        {
             return Err(format!("--host {host}: expected HOST:PORT"));
         }
         return Ok((host.clone(), LinkTransport::Tcp));
@@ -611,7 +682,11 @@ fn explicit_options(matches: &ArgMatches) -> std::collections::HashSet<String> {
 
 /// HEVC on macOS: VideoToolbox HEVC costs about 0.3 ms more encode than H.264 there but
 /// gives a clearly better picture at the same bitrate.
-pub const DEFAULT_CODEC: &str = if cfg!(target_os = "macos") { "hevc" } else { "h264" };
+pub const DEFAULT_CODEC: &str = if cfg!(target_os = "macos") {
+    "hevc"
+} else {
+    "h264"
+};
 
 impl Default for Args {
     /// The CLI defaults (`eyepiece-pc` without options).
@@ -632,6 +707,7 @@ pub fn prepare(a: &Args, log: &LogFn) -> Result<Option<Prepared>, String> {
     #[cfg(target_os = "linux")]
     limit_privileges(a)?;
     validate_numeric_options(a)?;
+    validate_head_view(a)?;
     eyepiece_av::ffi::set_log_level(ffmpeg_level(&a.ffmpeg_log)?);
     #[cfg(target_os = "linux")]
     if a.list {
@@ -691,6 +767,7 @@ pub fn prepare(a: &Args, log: &LogFn) -> Result<Option<Prepared>, String> {
         opentrack: (!a.opentrack.is_empty()).then(|| a.opentrack.clone()),
         print_pose: a.print_pose,
         head_tracking: a.head_tracking || a.no_video || a.print_pose,
+        head_view: a.head_view,
     });
     let preview = match &a.preview {
         Some(p) => Some(parse_preview_position(p)?),
@@ -706,6 +783,7 @@ pub fn prepare(a: &Args, log: &LogFn) -> Result<Option<Prepared>, String> {
         vf: a.vf.clone(),
         scale_mode: a.scale_mode.clone(),
         video: !a.no_video,
+        head_view: a.head_view,
         link,
         reconnect: a.reconnect,
         // a bridge this session launched (-1) exits with it anyway (its stream ends); Quit says so first,
@@ -736,25 +814,28 @@ fn real_main(a: Args, log: LogFn) -> Result<(), String> {
     let Some(prepared) = prepare(&a, &log)? else {
         return Ok(());
     };
+    let head_view = prepared.cfg.head_view;
 
     let ctl = Arc::new(Control::default());
     {
         let ctl = ctl.clone();
         let log = log.clone();
-        // stdin: r = recenter, i = IDR, q = quit (only when interactive)
+        // stdin: r = bridge recenter, v = local viewport recenter, i = IDR, q = quit
         if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             std::thread::spawn(move || {
                 for line in std::io::stdin().lock().lines() {
                     let Ok(l) = line else { break };
                     match l.trim() {
                         "r" => ctl.recenter.store(true, Ordering::Relaxed),
+                        "v" if head_view => ctl.recenter_viewport.store(true, Ordering::Relaxed),
+                        "v" => log("viewport recenter requires --head-view".into()),
                         "i" => ctl.idr.store(true, Ordering::Relaxed),
                         "q" => {
                             ctl.stop.store(true, Ordering::Relaxed);
                             break;
                         }
                         "" => {}
-                        x => log(format!("unknown key {x:?} (r/i/q)")),
+                        x => log(format!("unknown key {x:?} (r/v/i/q)")),
                     }
                 }
             });
@@ -801,6 +882,7 @@ mod tests {
         assert_eq!(args.gop, 0);
         assert!(!args.cpu_scale);
         assert!(!args.no_letterbox);
+        assert!(!args.head_view);
         assert!(args.preset.is_none());
         assert!(args.tune.is_none());
         assert!(args.profile.is_none());
@@ -808,28 +890,91 @@ mod tests {
     }
 
     #[test]
+    fn head_view_is_opt_in_and_limited_to_linux_x11_video() {
+        let defaults = Args::default();
+        validate_head_view(&defaults).unwrap();
+        let enabled = Args {
+            head_view: true,
+            source: "x11".into(),
+            ..defaults.clone()
+        };
+        if cfg!(all(target_os = "linux", feature = "x11")) {
+            validate_head_view(&enabled).unwrap();
+        } else {
+            assert!(validate_head_view(&enabled).is_err());
+        }
+        assert!(validate_head_view(&Args {
+            head_view: true,
+            source: "test".into(),
+            ..defaults.clone()
+        })
+        .unwrap_err()
+        .contains("--source x11"));
+        assert!(validate_head_view(&Args {
+            head_view: true,
+            source: "x11".into(),
+            no_video: true,
+            ..defaults
+        })
+        .unwrap_err()
+        .contains("video capture"));
+        assert!(validate_head_view(&Args {
+            head_view: true,
+            source: "x11".into(),
+            no_connect: true,
+            ..Args::default()
+        })
+        .unwrap_err()
+        .contains("bridge connection"));
+    }
+
+    #[test]
     fn usb_is_the_only_normal_connection_and_launches_the_bridge() {
         let (_, t) = pick_connection(&Args::default()).unwrap();
-        assert!(matches!(t, LinkTransport::Usb { serial: None, launch: Some(ref a) } if a == &["-1"]));
-        let args = Args::try_parse_from(["eyepiece-pc", "--serial", "S", "--bridge-args=-H -F 4"]).unwrap();
+        assert!(
+            matches!(t, LinkTransport::Usb { serial: None, launch: Some(ref a) } if a == &["-1"])
+        );
+        let args = Args::try_parse_from(["eyepiece-pc", "--serial", "S", "--bridge-args=-H -F 4"])
+            .unwrap();
         let (_, t) = pick_connection(&args).unwrap();
-        assert!(matches!(t, LinkTransport::Usb { serial: Some(ref s), launch: Some(ref a) }
-            if s == "S" && a == &["-1", "-H", "-F", "4"]));
+        assert!(
+            matches!(t, LinkTransport::Usb { serial: Some(ref s), launch: Some(ref a) }
+            if s == "S" && a == &["-1", "-H", "-F", "4"])
+        );
         // --no-launch (and the old name) uses the running bridge
         for flag in ["--no-launch", "--no-deploy"] {
-            let (_, t) = pick_connection(&Args::try_parse_from(["eyepiece-pc", flag]).unwrap()).unwrap();
+            let (_, t) =
+                pick_connection(&Args::try_parse_from(["eyepiece-pc", flag]).unwrap()).unwrap();
             assert!(matches!(t, LinkTransport::Usb { launch: None, .. }));
         }
         // TCP only for a test bridge, by HOST:PORT
-        let (addr, t) = pick_connection(&Args::try_parse_from(["eyepiece-pc", "--host", "127.0.0.1:4242"]).unwrap()).unwrap();
+        let (addr, t) = pick_connection(
+            &Args::try_parse_from(["eyepiece-pc", "--host", "127.0.0.1:4242"]).unwrap(),
+        )
+        .unwrap();
         assert!(matches!(t, LinkTransport::Tcp));
         assert_eq!(addr, "127.0.0.1:4242");
         for bad in ["127.0.0.1", ":1", "h:x"] {
-            assert!(pick_connection(&Args { host: Some(bad.into()), ..Args::default() }).is_err(), "{bad}");
+            assert!(
+                pick_connection(&Args {
+                    host: Some(bad.into()),
+                    ..Args::default()
+                })
+                .is_err(),
+                "{bad}"
+            );
         }
         // the ADB options are gone
-        for removed in ["--adb=adb", "--transport=adb", "--no-forward", "--port=42420"] {
-            assert!(Args::try_parse_from(["eyepiece-pc", removed]).is_err(), "{removed}");
+        for removed in [
+            "--adb=adb",
+            "--transport=adb",
+            "--no-forward",
+            "--port=42420",
+        ] {
+            assert!(
+                Args::try_parse_from(["eyepiece-pc", removed]).is_err(),
+                "{removed}"
+            );
         }
     }
 
@@ -846,13 +991,34 @@ mod tests {
         let valid = Args::default();
         validate_numeric_options(&valid).unwrap();
         for args in [
-            Args { fps: 0, ..valid.clone() },
-            Args { slices: 0, ..valid.clone() },
-            Args { vbv_frames: f64::NAN, ..valid.clone() },
-            Args { stats_interval: 0.0, ..valid.clone() },
-            Args { stats_interval: f64::INFINITY, ..valid.clone() },
-            Args { duration: Some(f64::NAN), ..valid.clone() },
-            Args { duration: Some(-1.0), ..valid },
+            Args {
+                fps: 0,
+                ..valid.clone()
+            },
+            Args {
+                slices: 0,
+                ..valid.clone()
+            },
+            Args {
+                vbv_frames: f64::NAN,
+                ..valid.clone()
+            },
+            Args {
+                stats_interval: 0.0,
+                ..valid.clone()
+            },
+            Args {
+                stats_interval: f64::INFINITY,
+                ..valid.clone()
+            },
+            Args {
+                duration: Some(f64::NAN),
+                ..valid.clone()
+            },
+            Args {
+                duration: Some(-1.0),
+                ..valid
+            },
         ] {
             assert!(validate_numeric_options(&args).is_err());
         }
@@ -897,21 +1063,44 @@ mod tests {
         let matches = Args::command()
             .try_get_matches_from(std::iter::once("eyepiece-pc").chain(argv.iter().copied()))
             .unwrap();
-        mode(&Args::from_arg_matches(&matches).unwrap(), &explicit_options(&matches), desktop)
+        mode(
+            &Args::from_arg_matches(&matches).unwrap(),
+            &explicit_options(&matches),
+            desktop,
+        )
     }
 
     #[test]
     fn the_web_ui_runs_by_default_and_one_run_options_select_the_command_line() {
-        let terminal = crate::rpc::WebOptions { open_browser: false, tray: false, start: true, terminal: true };
+        let terminal = crate::rpc::WebOptions {
+            open_browser: false,
+            tray: false,
+            start: true,
+            terminal: true,
+        };
         assert_eq!(mode_of(&[], false), Mode::Web(terminal.clone()));
-        assert_eq!(mode_of(&["--source", "test", "--bitrate", "30M"], false), Mode::Web(terminal.clone()));
+        assert_eq!(
+            mode_of(&["--source", "test", "--bitrate", "30M"], false),
+            Mode::Web(terminal.clone())
+        );
         assert_eq!(
             mode_of(&["--open-web"], false),
-            Mode::Web(crate::rpc::WebOptions { open_browser: true, ..terminal.clone() })
+            Mode::Web(crate::rpc::WebOptions {
+                open_browser: true,
+                ..terminal.clone()
+            })
         );
         assert_eq!(mode_of(&["--open"], false), mode_of(&["--open-web"], false));
         assert_eq!(mode_of(&["--no-web"], false), Mode::CommandLine);
-        for one_run in [&["--list"][..], &["--no-connect"], &["--duration", "10"], &["--frames", "5"], &["--dump", "x.h264"], &["--print-pose"], &["--preview"]] {
+        for one_run in [
+            &["--list"][..],
+            &["--no-connect"],
+            &["--duration", "10"],
+            &["--frames", "5"],
+            &["--dump", "x.h264"],
+            &["--print-pose"],
+            &["--preview"],
+        ] {
             assert_eq!(mode_of(one_run, false), Mode::CommandLine, "{one_run:?}");
         }
         assert!(matches!(mode_of(&["--web"], false), Mode::Web(_)));
@@ -919,13 +1108,21 @@ mod tests {
         // a desktop start: the browser opens, the stream only resumes, the tray icon
         assert_eq!(
             mode_of(&[], true),
-            Mode::Web(crate::rpc::WebOptions { open_browser: true, tray: cfg!(feature = "tray"), start: false, terminal: false })
+            Mode::Web(crate::rpc::WebOptions {
+                open_browser: true,
+                tray: cfg!(feature = "tray"),
+                start: false,
+                terminal: false
+            })
         );
     }
 
     #[test]
     fn help_fits_a_narrow_terminal() {
-        let help = Args::command().term_width(60).render_long_help().to_string();
+        let help = Args::command()
+            .term_width(60)
+            .render_long_help()
+            .to_string();
         let widest = help.lines().map(|line| line.chars().count()).max().unwrap();
         assert!(widest <= 60, "help line of {widest} columns");
     }
@@ -933,17 +1130,45 @@ mod tests {
     #[test]
     fn pane_options_validate_geometry_and_key() {
         let args = Args::try_parse_from([
-            "eyepiece-pc", "--pane", "640x480+100+50", "--color-key", "00ff00",
-            "--pane-alpha", "source",
-        ]).unwrap();
+            "eyepiece-pc",
+            "--pane",
+            "640x480+100+50",
+            "--color-key",
+            "00ff00",
+            "--pane-alpha",
+            "source",
+        ])
+        .unwrap();
         let pane = pane_config(&args).unwrap().unwrap();
-        assert_eq!((pane.pane.width, pane.pane.height, pane.pane.x, pane.pane.y), (640, 480, 100, 50));
-        assert!(matches!(pane.alpha, PackedAlpha::ColorKey { rgb: 0x00ff00, source_alpha: true, .. }));
-        for bad in ["640x480+1500+0", "641x480+0+0", "640x480+0+0+1", "640x480+-1+0"] {
-            let a = Args { pane: Some(bad.into()), ..Args::default() };
+        assert_eq!(
+            (pane.pane.width, pane.pane.height, pane.pane.x, pane.pane.y),
+            (640, 480, 100, 50)
+        );
+        assert!(matches!(
+            pane.alpha,
+            PackedAlpha::ColorKey {
+                rgb: 0x00ff00,
+                source_alpha: true,
+                ..
+            }
+        ));
+        for bad in [
+            "640x480+1500+0",
+            "641x480+0+0",
+            "640x480+0+0+1",
+            "640x480+-1+0",
+        ] {
+            let a = Args {
+                pane: Some(bad.into()),
+                ..Args::default()
+            };
             assert!(pane_config(&a).is_err(), "{bad}");
         }
-        let a = Args { pane: Some("640x480+0+0".into()), stereo: true, ..Args::default() };
+        let a = Args {
+            pane: Some("640x480+0+0".into()),
+            stereo: true,
+            ..Args::default()
+        };
         assert!(pane_config(&a).is_err());
     }
 
@@ -952,7 +1177,12 @@ mod tests {
         let opaque = pane_config(&Args::default()).unwrap().unwrap();
         assert_eq!(opaque.pane.format, PaneFormat::OpaqueBgra);
         assert_eq!(opaque.pane.encoded_size(), Ok((1920, 1080)));
-        assert!(pane_config(&Args { no_connect: true, ..Args::default() }).unwrap().is_none());
+        assert!(pane_config(&Args {
+            no_connect: true,
+            ..Args::default()
+        })
+        .unwrap()
+        .is_none());
         for options in [
             vec!["--alpha", "source"],
             vec!["--pane-alpha", "source"],
@@ -961,21 +1191,59 @@ mod tests {
         ] {
             let args = Args::try_parse_from(std::iter::once("eyepiece-pc").chain(options)).unwrap();
             let config = pane_config(&args).unwrap().unwrap();
-            assert_eq!((config.pane.x, config.pane.y, config.pane.width, config.pane.height), (0, 0, 1920, 1080));
+            assert_eq!(
+                (
+                    config.pane.x,
+                    config.pane.y,
+                    config.pane.width,
+                    config.pane.height
+                ),
+                (0, 0, 1920, 1080)
+            );
             assert_eq!(config.pane.encoded_size(), Ok((3840, 1080)));
-            assert!(pane_config(&Args { stereo: true, ..args }).is_err());
+            assert!(pane_config(&Args {
+                stereo: true,
+                ..args
+            })
+            .is_err());
         }
-        assert!(pane_config(&Args { key_blend: 1.1, ..Args::default() }).is_err());
-        assert_eq!(pane_config(&Args { key_blend: 0.1, key_similarity: 0.1, ..Args::default() }).unwrap().unwrap().pane.format, PaneFormat::OpaqueBgra);
-        assert!(pane_config(&Args { reconnect: true, ..Args::default() }).is_ok());
-        assert!(pane_config(&Args { stereo: true, ..Args::default() }).is_err());
+        assert!(pane_config(&Args {
+            key_blend: 1.1,
+            ..Args::default()
+        })
+        .is_err());
+        assert_eq!(
+            pane_config(&Args {
+                key_blend: 0.1,
+                key_similarity: 0.1,
+                ..Args::default()
+            })
+            .unwrap()
+            .unwrap()
+            .pane
+            .format,
+            PaneFormat::OpaqueBgra
+        );
+        assert!(pane_config(&Args {
+            reconnect: true,
+            ..Args::default()
+        })
+        .is_ok());
+        assert!(pane_config(&Args {
+            stereo: true,
+            ..Args::default()
+        })
+        .is_err());
     }
 
     #[test]
     fn disabling_transparency_uses_unpacked_output_with_or_without_pip() {
         for pane in [None, Some("640x480+100+50".to_string())] {
             for key in [false, true] {
-                let mut args = Args { pane: pane.clone(), ..Args::default() };
+                let mut args = Args {
+                    pane: pane.clone(),
+                    ..Args::default()
+                };
                 if key {
                     args.color_key = Some("00ff00".into());
                 } else {

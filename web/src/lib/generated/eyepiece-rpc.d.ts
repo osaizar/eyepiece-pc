@@ -83,6 +83,9 @@ export namespace eyepiece {
                 /** Envelope recenter */
                 recenter?: (eyepiece.rpc.v1.IRecenter|null);
 
+                /** Envelope local viewport recenter */
+                recenterViewport?: (eyepiece.rpc.v1.IRecenter|null);
+
                 /** Envelope forceIdr */
                 forceIdr?: (eyepiece.rpc.v1.IForceIdr|null);
 
@@ -201,6 +204,9 @@ export namespace eyepiece {
                 /** Envelope recenter. */
                 public recenter?: (eyepiece.rpc.v1.IRecenter|null);
 
+                /** Envelope local viewport recenter. */
+                public recenterViewport?: (eyepiece.rpc.v1.IRecenter|null);
+
                 /** Envelope forceIdr. */
                 public forceIdr?: (eyepiece.rpc.v1.IForceIdr|null);
 
@@ -283,7 +289,7 @@ export namespace eyepiece {
                 public configureAck?: (eyepiece.rpc.v1.IAcknowledgement|null);
 
                 /** Envelope message. */
-                public message?: ("getState"|"setProperties"|"start"|"stop"|"restart"|"recenter"|"forceIdr"|"setPreview"|"setCommandLine"|"listKmsOutputs"|"setGogglesSetting"|"state"|"error"|"log"|"pose"|"metrics"|"preview"|"acknowledged"|"kmsOutputs"|"goggles"|"video"|"ping"|"control"|"guiAlpha"|"pong"|"frame"|"info"|"keyRequest"|"guiAlphaAck"|"paneAlpha"|"paneAlphaAck"|"configure"|"configureAck");
+                public message?: ("getState"|"setProperties"|"start"|"stop"|"restart"|"recenter"|"forceIdr"|"setPreview"|"setCommandLine"|"listKmsOutputs"|"setGogglesSetting"|"recenterViewport"|"state"|"error"|"log"|"pose"|"metrics"|"preview"|"acknowledged"|"kmsOutputs"|"goggles"|"video"|"ping"|"control"|"guiAlpha"|"pong"|"frame"|"info"|"keyRequest"|"guiAlphaAck"|"paneAlpha"|"paneAlphaAck"|"configure"|"configureAck");
 
                 /**
                  * Creates a new Envelope instance using the specified properties.

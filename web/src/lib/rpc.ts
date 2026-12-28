@@ -15,6 +15,7 @@ export type RpcCommand = Pick<
   | "stop"
   | "restart"
   | "recenter"
+  | "recenterViewport"
   | "forceIdr"
   | "setPreview"
   | "setCommandLine"

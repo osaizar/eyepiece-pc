@@ -7,8 +7,10 @@ import {
   describeSettings,
   groupSettings,
   colorPickerValue,
+  poseTelemetryEnabled,
   selectedChoice,
   settingSliderStep,
+  trackingEnabled,
   type Setting,
 } from "./panel-model";
 
@@ -26,6 +28,13 @@ function setting(overrides: Partial<Setting> = {}): Setting {
 }
 
 describe("panel model", () => {
+  it("distinguishes bridge pose telemetry from opentrack output", () => {
+    const headViewOnly = { head_tracking: false, head_view: true };
+    expect(trackingEnabled(headViewOnly)).toBe(false);
+    expect(poseTelemetryEnabled(headViewOnly)).toBe(true);
+    expect(poseTelemetryEnabled({ head_tracking: false, head_view: false })).toBe(false);
+  });
+
   it("normalizes valid color keys and falls back for invalid values", () => {
     expect(colorPickerValue("#a1B2c3")).toBe("#a1B2c3");
     expect(colorPickerValue("abcdef")).toBe("#abcdef");

@@ -18,8 +18,10 @@
     latest,
     schema,
     values,
+    runningValues,
     trackingImplied,
     trackingOn,
+    poseTelemetryOn,
     running,
     changeSetting,
     changeAlphaSettings,
@@ -34,8 +36,10 @@
     latest: Metrics;
     schema: Schema | undefined;
     values: Record<string, unknown>;
+    runningValues: Record<string, unknown>;
     trackingImplied: boolean;
     trackingOn: boolean;
+    poseTelemetryOn: boolean;
     running: boolean;
     changeSetting: (setting: Setting, value: unknown) => Promise<void>;
     changeAlphaSettings: (changes: Record<string, unknown>) => Promise<void>;
@@ -45,6 +49,7 @@
   } = $props();
 
   const headTrackingSetting = $derived(findSetting(schema, "head_tracking"));
+  const headViewSetting = $derived(findSetting(schema, "head_view"));
   const paneSetting = $derived(findSetting(schema, "pane"));
   const alphaSetting = $derived(findSetting(schema, "alpha"));
   const opacitySettings = $derived(
@@ -131,11 +136,22 @@
         >
         <button
           class="icon-button"
-          disabled={!running || !trackingOn}
+          disabled={!running || !poseTelemetryOn}
           aria-label="Recenter Head Pose"
           title="Recenter Head Pose"
           onclick={() => send({ recenter: {} })}><Icon name="recenter" /></button
         >
+        {#if headViewSetting && headViewSetting.visible !== false}
+          <button
+            class="icon-button"
+            disabled={!running || !runningValues.head_view || runningValues.source !== "x11"}
+            aria-label="Recenter Viewport"
+            title={!runningValues.head_view || runningValues.source !== "x11"
+              ? "Enable Head-Directed X11 Viewport to use local recenter"
+              : "Recenter Viewport"}
+            onclick={() => send({ recenterViewport: {} })}><Icon name="recenter" /></button
+          >
+        {/if}
       </div>
     </div>
     <div class="visual-slot"><PoseView {pose} /></div>

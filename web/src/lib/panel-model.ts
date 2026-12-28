@@ -126,6 +126,7 @@ export const settingGroups = [
       "cpu_scale",
       "scale_mode",
       "vf",
+      "head_view",
     ],
   ],
   [
@@ -253,6 +254,11 @@ export function titleCase(label: string): string {
 
 export function trackingEnabled(current: Record<string, unknown>): boolean {
   return Boolean(current.head_tracking || current.no_video || current.print_pose);
+}
+
+/** Whether the bridge sends pose telemetry for either opentrack or local head-view. */
+export function poseTelemetryEnabled(current: Record<string, unknown>): boolean {
+  return trackingEnabled(current) || Boolean(current.head_view);
 }
 
 export function describeSettings(current: Record<string, unknown>, schema?: Schema): string {

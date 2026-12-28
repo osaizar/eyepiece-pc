@@ -50,6 +50,7 @@
     {"name":"vf","group":"Video","description":"Additional video filters","type":"optional_string","default":null},
     {"name":"no_video","group":"Video","description":"Head tracking only","type":"boolean","default":false},
     {"name":"head_tracking","group":"Video","description":"Head tracking to opentrack","type":"boolean","default":true},
+    {"name":"head_view","group":"Video","description":"Head-directed X11 viewport","type":"boolean","default":false},
     {"name":"opentrack","group":"Outputs / diagnostics","description":"opentrack UDP destination","type":"string","default":"127.0.0.1:4242"},
     {"name":"print_pose","group":"Outputs / diagnostics","description":"Print pose","type":"boolean","default":false},
     {"name":"preview","group":"Outputs / diagnostics","description":"External ffplay preview position","type":"optional_string","default":null},

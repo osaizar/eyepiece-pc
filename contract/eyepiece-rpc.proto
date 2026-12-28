@@ -83,6 +83,8 @@ message Envelope {
     SetCommandLine set_command_line = 18;
     ListKmsOutputs list_kms_outputs = 19;
     SetGogglesSetting set_goggles_setting = 20;
+    // RPC client -> PC: recenter the local viewport, not goggles/opentrack.
+    Recenter recenter_viewport = 21;
     // PC -> RPC client: replies and unsolicited events.
     State state = 30;
     Error error = 31;
@@ -156,7 +158,6 @@ message Restart {}
 
 // Recenter the active head tracker; ForceIdr requests a video keyframe.
 message Recenter {}
-
 message ForceIdr {}
 
 // Subscribe or unsubscribe from encoded video previews.
