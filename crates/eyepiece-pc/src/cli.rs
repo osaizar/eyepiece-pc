@@ -88,6 +88,9 @@ pub struct Args {
     /// x11: region WxH+X+Y (default: whole screen)
     #[arg(long)]
     pub region: Option<String>,
+    /// x11: composite the XFixes cursor into captured frames (requires server XFixes 2.0+)
+    #[arg(long)]
+    pub x11_cursor: bool,
     /// file: media file (looped)
     #[arg(long)]
     pub input: Option<String>,
@@ -468,6 +471,7 @@ pub(crate) fn build_source(a: &Args) -> Result<SourceKind, String> {
             display: a.display.clone(),
             region: a.region.as_deref().map(parse_region).transpose()?,
             vblank_device: a.kms_device.clone(),
+            cursor: a.x11_cursor,
         },
         #[cfg(all(target_os = "linux", feature = "pipewire"))]
         "pipewire" => SourceKind::PipeWire { restore_token_file: a.restore_token.clone(), cursor: a.cursor },

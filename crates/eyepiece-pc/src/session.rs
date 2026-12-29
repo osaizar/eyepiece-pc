@@ -30,7 +30,12 @@ pub enum SourceKind {
     #[cfg(target_os = "linux")]
     Kms { device: String, plane: u32, output: Option<String>, simulate: bool },
     #[cfg(all(target_os = "linux", feature = "x11"))]
-    X11 { display: Option<String>, region: Option<(u32, u32, i32, i32)>, vblank_device: String },
+    X11 {
+        display: Option<String>,
+        region: Option<(u32, u32, i32, i32)>,
+        vblank_device: String,
+        cursor: bool,
+    },
     #[cfg(all(target_os = "linux", feature = "pipewire"))]
     PipeWire { restore_token_file: Option<PathBuf>, cursor: bool },
     #[cfg(windows)]
@@ -220,13 +225,14 @@ fn make_source(cfg: &Config, _encoder_family: encoder::Family) -> Result<Box<dyn
             }
         }
         #[cfg(all(target_os = "linux", feature = "x11"))]
-        SourceKind::X11 { display, region, vblank_device } => {
+        SourceKind::X11 { display, region, vblank_device, cursor } => {
             let x = eyepiece_capture::x11::X11Capture::open(&eyepiece_capture::x11::X11Config {
                 display: display.clone(),
                 region: *region,
                 fps,
                 sync: cfg.sync,
                 vblank_device: vblank_device.clone(),
+                cursor: *cursor,
             })?;
             Box::new(eyepiece_av::CaptureSource::new(Box::new(x), &cfg.drm_device))
         }

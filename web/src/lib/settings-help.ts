@@ -13,6 +13,7 @@ export const settingsHelp: Record<string, string> = {
   sync: "Capture on display refresh, poll for new frames, or use a free-running timer.",
   display: "X11 display address; leave empty to use the DISPLAY environment variable.",
   region: "X11 capture region in WIDTHxHEIGHT+X+Y format; leave empty for the whole screen.",
+  x11_cursor: "Include the XFixes cursor in X11 frames. Requires XFixes 2.0+ on the server and applies on the next stream start.",
   input: "Media file to use as the capture source; playback loops.",
   lavfi: "FFmpeg source graph for the test source; leave empty for the default test pattern.",
   restore_token: "File used to save the PipeWire portal token for future capture sessions.",

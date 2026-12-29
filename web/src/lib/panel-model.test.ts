@@ -75,6 +75,7 @@ describe("groupSettings", () => {
       version: 1,
       settings: [
         setting({ name: "fps" }),
+        setting({ name: "x11_cursor" }),
         setting({ name: "codec", visible: false }),
         setting({ name: "mystery" }),
         setting({ name: "color_key" }),
@@ -82,7 +83,7 @@ describe("groupSettings", () => {
     };
     const groups = groupSettings(schema, ["color_key"]);
     expect(groups.map((group) => [group.name, group.settings.map((item) => item.name)])).toEqual([
-      ["Capture", ["fps"]],
+      ["Capture", ["fps", "x11_cursor"]],
       ["Other", ["mystery"]],
     ]);
   });

@@ -312,7 +312,7 @@ fn setting_visible(
         "bridge_args" => !args.no_connect && !args.no_launch && args.host.is_none(),
         "serial" | "no_launch" => !args.no_connect && args.host.is_none(),
         "host" | "reconnect" | "stop_bridge" => !args.no_connect,
-        "source" | "fps" | "cursor" | "sync" | "output" | "kms_device" | "kms_plane"
+        "source" | "fps" | "cursor" | "x11_cursor" | "sync" | "output" | "kms_device" | "kms_plane"
         | "kms_simulate" | "display" | "region" | "input" | "lavfi" | "restore_token"
         | "display_id" | "dxgi" | "dxgi_cursor" => {
             if !video {
@@ -324,6 +324,7 @@ fn setting_visible(
             match name {
                 "source" | "fps" => true,
                 "cursor" => matches!(source, "pipewire" | "screencapturekit"),
+                "x11_cursor" => source == "x11",
                 "sync" => matches!(source, "kms" | "x11"),
                 "output" | "kms_plane" | "kms_simulate" => source == "kms",
                 "kms_device" => matches!(source, "kms" | "x11"),
@@ -1528,8 +1529,15 @@ mod tests {
     #[test]
     fn related_settings_follow_source_and_encoder() {
         let mut args = Args::default();
+        assert!(!setting_visible("x11_cursor", &args, &[], None));
+        args.source = "x11".into();
+        assert_eq!(
+            setting_visible("x11_cursor", &args, &[], None),
+            cfg!(all(target_os = "linux", feature = "x11"))
+        );
         args.source = "file".into();
         assert!(setting_visible("input", &args, &[], None));
+        assert!(!setting_visible("x11_cursor", &args, &[], None));
         assert!(!setting_visible("sync", &args, &[], None));
         assert!(!setting_visible("kms_plane", &args, &[], None));
 
@@ -1608,6 +1616,7 @@ mod tests {
         let args = default_args(&schema).unwrap();
         validate_args(&args, &schema).unwrap();
         assert!(args.cursor);
+        assert!(!args.x11_cursor);
         assert!(args.head_tracking);
         assert_eq!(args.stats_interval, 0.1);
         let exposed_schema = serde_json::to_value(&schema).unwrap();
@@ -1625,7 +1634,7 @@ mod tests {
                 "unknown schema setting {}",
                 setting.name
             );
-            if !["cursor", "head_tracking", "stats_interval"].contains(&setting.name.as_str()) {
+        if !["cursor", "head_tracking", "stats_interval"].contains(&setting.name.as_str()) {
                 assert_eq!(
                     expected[&setting.name], setting.default,
                     "wrong default for {}",

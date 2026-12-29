@@ -101,6 +101,7 @@ export const settingGroups = [
       "kms_simulate",
       "display",
       "region",
+      "x11_cursor",
       "input",
       "lavfi",
       "restore_token",
