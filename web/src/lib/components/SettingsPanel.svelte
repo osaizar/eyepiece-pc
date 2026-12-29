@@ -171,6 +171,15 @@
                       value={((values[setting.name] as string[]) ?? []).join("\n")}
                       onchange={(event) => changeSetting(setting, event.currentTarget.value)}
                     ></textarea>
+                  {:else if setting.name === "head_view_gap_color"}
+                    <input
+                      aria-label={setting.description}
+                      type="color"
+                      value={typeof values[setting.name] === "string" && /^#?[\da-f]{6}$/i.test(values[setting.name] as string)
+                        ? `#${(values[setting.name] as string).replace(/^#/, "")}`
+                        : "#000000"}
+                      onchange={(event) => changeSetting(setting, event.currentTarget.value)}
+                    />
                   {:else if sliderStep !== undefined}
                     <span class="range-setting">
                       <input

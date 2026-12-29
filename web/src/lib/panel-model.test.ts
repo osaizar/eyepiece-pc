@@ -95,6 +95,28 @@ describe("groupSettings", () => {
       ["Other", ["mystery"]],
     ]);
   });
+
+  it("keeps the head-view seam controls with the Video settings", () => {
+    const schema = {
+      version: 1,
+      settings: [
+        setting({ name: "head_view_gap_width_px" }),
+        setting({ name: "head_view_gap_color" }),
+        setting({ name: "head_view" }),
+      ],
+    };
+    const groups = groupSettings(schema);
+    expect(groups).toEqual([
+      {
+        name: "Video",
+        settings: [
+          expect.objectContaining({ name: "head_view" }),
+          expect.objectContaining({ name: "head_view_gap_width_px" }),
+          expect.objectContaining({ name: "head_view_gap_color" }),
+        ],
+      },
+    ]);
+  });
 });
 
 describe("describeSettings", () => {

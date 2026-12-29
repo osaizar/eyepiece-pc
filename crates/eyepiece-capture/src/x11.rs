@@ -11,10 +11,12 @@ use std::sync::{
     Arc,
 };
 use x11rb::connection::Connection;
+use x11rb::protocol::randr::ConnectionExt as RandrConnectionExt;
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto::ImageFormat;
 
 const X11_COORD_MAX: u32 = i16::MAX as u32;
+const MAX_GAP_WIDTH: u32 = 512;
 
 /// Cloneable latest-value control for an X11 capture viewport.
 ///
@@ -68,6 +70,24 @@ pub struct X11Config {
     pub sync: SyncMode,
     /// DRM device used for vblank pacing
     pub vblank_device: String,
+    /// Optional solid-color overlay at adjacent RandR monitor seams.
+    pub gap: Option<X11Gap>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct X11Gap {
+    /// Width of the seam band in captured desktop pixels. Zero disables it.
+    pub width: u32,
+    /// RGB color.
+    pub color: [u8; 3],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GapRect {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
 }
 
 pub struct X11Capture {
@@ -81,6 +101,8 @@ pub struct X11Capture {
     x: i16,
     y: i16,
     dynamic_origin: Option<Arc<AtomicU64>>,
+    gaps: Vec<GapRect>,
+    gap_color: [u8; 3],
     pacer: Pacer,
     vblank: Option<VblankClock>,
 }
@@ -121,6 +143,34 @@ impl X11Capture {
             ));
         }
         let (max_x, max_y) = validate_viewport(root_w, root_h, w, h)?;
+        let (gaps, gap_color) = match cfg.gap.filter(|gap| gap.width > 0) {
+            Some(gap) => {
+                if gap.width > MAX_GAP_WIDTH {
+                    return Err(format!(
+                        "X11 monitor seam gap width must be at most {MAX_GAP_WIDTH} pixels"
+                    ));
+                }
+                let monitors = conn
+                    .randr_get_monitors(root, true)
+                    .map_err(|e| format!("query XRandR monitors: {e}"))?
+                    .reply()
+                    .map_err(|e| format!("query XRandR monitors: {e}"))?;
+                let monitors = monitors
+                    .monitors
+                    .iter()
+                    .map(|monitor| {
+                        (
+                            i32::from(monitor.x),
+                            i32::from(monitor.y),
+                            i32::from(monitor.width),
+                            i32::from(monitor.height),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                (monitor_gap_rects(&monitors, gap.width), gap.color)
+            }
+            None => (Vec::new(), [0, 0, 0]),
+        };
         if !controlled {
             validate_fixed_origin(requested_x, requested_y, max_x, max_y)?;
         }
@@ -197,11 +247,96 @@ impl X11Capture {
                 x,
                 y,
                 dynamic_origin,
+                gaps,
+                gap_color,
                 pacer: Pacer::new(cfg.fps, refresh),
                 vblank,
             },
             origin_handle,
         ))
+    }
+}
+
+fn monitor_gap_rects(monitors: &[(i32, i32, i32, i32)], width: u32) -> Vec<GapRect> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let half = (width / 2) as i32;
+    let band = |coordinate: i32, from: i32, to: i32| GapRect {
+        x0: coordinate - half,
+        y0: from,
+        x1: coordinate - half + width as i32,
+        y1: to,
+    };
+    let mut result = Vec::new();
+    for (i, &(ax, ay, aw, ah)) in monitors.iter().enumerate() {
+        for &(bx, by, bw, bh) in &monitors[i + 1..] {
+            let vertical_from = ay.max(by);
+            let vertical_to = (ay + ah).min(by + bh);
+            if vertical_from < vertical_to {
+                if ax + aw == bx {
+                    result.push(band(ax + aw, vertical_from, vertical_to));
+                } else if bx + bw == ax {
+                    result.push(band(bx + bw, vertical_from, vertical_to));
+                }
+            }
+            let horizontal_from = ax.max(bx);
+            let horizontal_to = (ax + aw).min(bx + bw);
+            if horizontal_from < horizontal_to {
+                if ay + ah == by {
+                    result.push(GapRect {
+                        x0: horizontal_from,
+                        y0: ay + ah - half,
+                        x1: horizontal_to,
+                        y1: ay + ah - half + width as i32,
+                    });
+                } else if by + bh == ay {
+                    result.push(GapRect {
+                        x0: horizontal_from,
+                        y0: by + bh - half,
+                        x1: horizontal_to,
+                        y1: by + bh - half + width as i32,
+                    });
+                }
+            }
+        }
+    }
+    result
+}
+
+fn paint_gaps(
+    data: &mut [u8],
+    width: u32,
+    height: u32,
+    origin: (u32, u32),
+    gaps: &[GapRect],
+    color: [u8; 3],
+) {
+    if gaps.is_empty() {
+        return;
+    }
+    let stride = width as usize * 4;
+    let view_x0 = origin.0 as i32;
+    let view_y0 = origin.1 as i32;
+    let view_x1 = view_x0 + width as i32;
+    let view_y1 = view_y0 + height as i32;
+    let pixel = [color[2], color[1], color[0], 0];
+    for gap in gaps {
+        let x0 = gap.x0.max(view_x0);
+        let y0 = gap.y0.max(view_y0);
+        let x1 = gap.x1.min(view_x1);
+        let y1 = gap.y1.min(view_y1);
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        for y in y0..y1 {
+            let row = (y - view_y0) as usize * stride;
+            let start = row + (x0 - view_x0) as usize * 4;
+            let end = row + (x1 - view_x0) as usize * 4;
+            for px in data[start..end].chunks_exact_mut(4) {
+                px.copy_from_slice(&pixel);
+            }
+        }
     }
 }
 
@@ -280,7 +415,15 @@ impl Capture for X11Capture {
             .reply()
             .map_err(|e| format!("XShmGetImage: {e}"))?;
         let n = self.w as usize * self.h as usize * 4;
-        let data = unsafe { std::slice::from_raw_parts(self.addr, n) }.to_vec();
+        let mut data = unsafe { std::slice::from_raw_parts(self.addr, n) }.to_vec();
+        paint_gaps(
+            &mut data,
+            self.w,
+            self.h,
+            origin,
+            &self.gaps,
+            self.gap_color,
+        );
         Ok(Some(Frame {
             t_us: t,
             t_ready_us: mono_us(),
@@ -374,5 +517,42 @@ mod tests {
         assert!(validate_fixed_origin(641, 0, 640, 360).is_err());
         assert!(validate_fixed_origin(0, 361, 640, 360).is_err());
         assert_eq!(validate_fixed_origin(640, 360, 640, 360), Ok(()));
+    }
+
+    #[test]
+    fn adjacent_monitor_seams_create_centered_bands_only_over_overlap() {
+        assert_eq!(
+            monitor_gap_rects(&[(0, 0, 100, 100), (100, 20, 100, 60)], 5),
+            vec![GapRect {
+                x0: 98,
+                y0: 20,
+                x1: 103,
+                y1: 80
+            }]
+        );
+        assert!(monitor_gap_rects(&[(0, 0, 100, 100), (110, 0, 100, 100)], 5).is_empty());
+        assert!(monitor_gap_rects(&[(0, 0, 100, 100), (100, 0, 100, 100)], 0).is_empty());
+    }
+
+    #[test]
+    fn seam_overlay_clips_to_viewport_and_writes_rgb_as_bgrx() {
+        let mut data = vec![255; 4 * 3 * 2];
+        paint_gaps(
+            &mut data,
+            3,
+            2,
+            (2, 0),
+            &[GapRect {
+                x0: 3,
+                y0: 0,
+                x1: 5,
+                y1: 2,
+            }],
+            [1, 2, 3],
+        );
+        assert_eq!(&data[0..4], &[255; 4]);
+        assert_eq!(&data[4..8], &[3, 2, 1, 0]);
+        assert_eq!(&data[8..12], &[3, 2, 1, 0]);
+        assert_eq!(&data[12..16], &[255; 4]);
     }
 }

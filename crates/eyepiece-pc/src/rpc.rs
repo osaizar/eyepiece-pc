@@ -342,12 +342,18 @@ fn setting_visible(
     match name {
         "no_connect" => true,
         "head_view" => cfg!(all(target_os = "linux", feature = "x11")),
+        "head_view_gap_width_px" | "head_view_gap_color" => {
+            cfg!(all(target_os = "linux", feature = "x11"))
+                && args.head_view
+                && source == "x11"
+                && video
+        }
         "bridge_args" => !args.no_connect && !args.no_launch && args.host.is_none(),
         "serial" | "no_launch" => !args.no_connect && args.host.is_none(),
         "host" | "reconnect" | "stop_bridge" => !args.no_connect,
-        "source" | "fps" | "cursor" | "sync" | "output" | "kms_device"
-        | "kms_plane" | "kms_simulate" | "display" | "region" | "input" | "lavfi"
-        | "restore_token" | "display_id" | "dxgi" | "dxgi_cursor" => {
+        "source" | "fps" | "cursor" | "sync" | "output" | "kms_device" | "kms_plane"
+        | "kms_simulate" | "display" | "region" | "input" | "lavfi" | "restore_token"
+        | "display_id" | "dxgi" | "dxgi_cursor" => {
             if !video {
                 return false;
             }
@@ -1841,6 +1847,16 @@ mod tests {
             setting_visible("head_view", &args, &[], None),
             cfg!(all(target_os = "linux", feature = "x11"))
         );
+        let gaps = Args {
+            head_view: true,
+            source: "x11".into(),
+            ..args.clone()
+        };
+        assert_eq!(
+            setting_visible("head_view_gap_width_px", &gaps, &[], None),
+            cfg!(all(target_os = "linux", feature = "x11"))
+        );
+        assert!(!setting_visible("head_view_gap_color", &args, &[], None));
         let names: std::collections::HashSet<_> =
             schema.settings.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(

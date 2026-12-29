@@ -210,6 +210,7 @@ mod diagnostic {
             fps: 60.0,
             sync: SyncMode::Timer,
             vblank_device: String::new(),
+            gap: None,
         };
         let (mut capture, origin) = X11Capture::open_controlled(&config)?;
         let (max_x, max_y) = origin.max_origin();

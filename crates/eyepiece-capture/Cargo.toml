@@ -21,7 +21,7 @@ eyepiece-link = { path = "../eyepiece-link" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-x11rb = { version = "0.13", features = ["shm"], optional = true }
+x11rb = { version = "0.13", features = ["shm", "randr"], optional = true }
 pipewire = { version = "0.9", optional = true, features = ["v0_3_33"] }
 ashpd = { version = "0.12", optional = true, default-features = false, features = ["async-std"] }
 pollster = { version = "0.4", optional = true }

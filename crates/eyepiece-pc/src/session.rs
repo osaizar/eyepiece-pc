@@ -88,6 +88,10 @@ pub struct Config {
     pub video: bool,
     /// Pan a controlled X11 viewport with fresh bridge pose samples.
     pub head_view: bool,
+    /// Pixel width of the color bands at adjacent monitor seams.
+    pub head_view_gap_width_px: u32,
+    /// RGB seam-gap color.
+    pub head_view_gap_color: [u8; 3],
     /// None: no bridge (encode only, e.g. with `dump`)
     pub link: Option<LinkOptions>,
     pub reconnect: bool,
@@ -339,6 +343,7 @@ fn make_source(cfg: &Config, _encoder_family: encoder::Family) -> Result<Box<dyn
                 fps,
                 sync: cfg.sync,
                 vblank_device: vblank_device.clone(),
+                gap: None,
             })?;
             Box::new(eyepiece_av::CaptureSource::new(
                 Box::new(x),
@@ -450,6 +455,10 @@ fn make_head_view_source(
         fps,
         sync: cfg.sync,
         vblank_device: vblank_device.clone(),
+        gap: (cfg.head_view_gap_width_px > 0).then_some(eyepiece_capture::x11::X11Gap {
+            width: cfg.head_view_gap_width_px,
+            color: cfg.head_view_gap_color,
+        }),
     };
     let (capture, origin) = eyepiece_capture::x11::X11Capture::open_controlled(&capture_cfg)?;
     let (max_x, max_y) = origin.max_origin();

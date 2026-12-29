@@ -205,6 +205,12 @@ pub struct Args {
     /// pan the Linux X11 capture viewport with head pose (independent of opentrack output)
     #[arg(long)]
     pub head_view: bool,
+    /// color-band width in pixels at adjacent XRandR monitor seams; 0 disables it
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(0..=512))]
+    pub head_view_gap_width_px: u32,
+    /// RGB color for monitor seam bands, as RRGGBB or #RRGGBB
+    #[arg(long, default_value = "000000")]
+    pub head_view_gap_color: String,
 
     // ---- outputs / diagnostics ----
     /// send pose to opentrack 'UDP over network' input ('' = off)
@@ -496,7 +502,19 @@ fn validate_numeric_options(a: &Args) -> Result<(), String> {
     {
         return Err("--duration must be a finite non-negative number".into());
     }
+    parse_rgb_hex(&a.head_view_gap_color)?;
     Ok(())
+}
+
+fn parse_rgb_hex(value: &str) -> Result<[u8; 3], String> {
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!(
+            "--head-view-gap-color must be RRGGBB or #RRGGBB, got {value:?}"
+        ));
+    }
+    let channel = |start| u8::from_str_radix(&hex[start..start + 2], 16).unwrap();
+    Ok([channel(0), channel(2), channel(4)])
 }
 
 pub(crate) fn validate_head_view(a: &Args) -> Result<(), String> {
@@ -784,6 +802,8 @@ pub fn prepare(a: &Args, log: &LogFn) -> Result<Option<Prepared>, String> {
         scale_mode: a.scale_mode.clone(),
         video: !a.no_video,
         head_view: a.head_view,
+        head_view_gap_width_px: a.head_view_gap_width_px,
+        head_view_gap_color: parse_rgb_hex(&a.head_view_gap_color)?,
         link,
         reconnect: a.reconnect,
         // a bridge this session launched (-1) exits with it anyway (its stream ends); Quit says so first,
@@ -1024,6 +1044,15 @@ mod tests {
         }
         assert!(ffmpeg_level("unknown").is_err());
         assert_eq!(ffmpeg_level("warning").unwrap(), 24);
+    }
+
+    #[test]
+    fn monitor_gap_color_parses_rgb_hex() {
+        assert_eq!(parse_rgb_hex("0102fF"), Ok([1, 2, 255]));
+        assert_eq!(parse_rgb_hex("#A0b1C2"), Ok([160, 177, 194]));
+        assert!(parse_rgb_hex("#12345").is_err());
+        assert!(parse_rgb_hex("gg0000").is_err());
+        assert!(parse_rgb_hex("１２3456").is_err());
     }
 
     #[test]

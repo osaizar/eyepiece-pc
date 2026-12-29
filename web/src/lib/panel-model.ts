@@ -127,6 +127,8 @@ export const settingGroups = [
       "scale_mode",
       "vf",
       "head_view",
+      "head_view_gap_width_px",
+      "head_view_gap_color",
     ],
   ],
   [

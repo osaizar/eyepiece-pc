@@ -35,6 +35,11 @@ By default, head view captures a 1920×1080 viewport. `--region WxH+X+Y` sets it
 to the reachable X11 root bounds. Without `--head-view`, the existing X11 region behavior is
 unchanged. A region larger than the X11 root is rejected.
 
+When head view is active, a 3-pixel black band is painted over each seam where active XRandR
+monitors meet. Set `--head-view-gap-width-px 0` to disable it, adjust the pixel width, and use
+`--head-view-gap-color RRGGBB` to change the color (for example `--head-view-gap-color 202020`).
+The settings are also available in the web UI while head view is enabled.
+
 Head view follows only fresh, active pose samples using their PC-monotonic arrival time. The
 goggles' device timestamp is not compared with the PC clock. Missing/stale tracking holds the
 last view, and recovery re-anchors to avoid a jump. `v` on the interactive stdin (or the
